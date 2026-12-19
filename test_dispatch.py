@@ -929,7 +929,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         st={x:pools.fresh_pool() for x in pools.COOLDOWN}; st["tasks"]={}; st["opencode"]["cooled"]=True
         (self.root/"pools.json").write_text(json.dumps(st)); r=self.invoke(extra=self.OPENCODE_FIRST)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(self.summary()["pool_skips"]["opencode"],"PREFLIGHT")
-        st["codex"]["cooled"]=True; (self.root/"pools.json").write_text(json.dumps(st)); r=self.invoke("high",task="codexdown")
+        st["codex"]["cooled"]=True; st["codex"]["until"]=time.time()+3600; (self.root/"pools.json").write_text(json.dumps(st)); r=self.invoke("high",task="codexdown")
         self.assertNotEqual(r.returncode,0); self.assertEqual(self.summary("codexdown")["state"],"ENVIRONMENT_ERROR")
 
     def test_existing_ledger_task_gets_suffix(self):
@@ -1347,6 +1347,34 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertEqual(modes, ["accept-edits", "plan"]); self.assertEqual(self.authors(), ["agy"])
         author_call = [c for c in self.launched() if c["tool"] == "agy"][0]
         self.assertIn(".git/", json.dumps(author_call["settings"]["permissions"]["deny"]))
+    def test_author_prompt_tells_codex_the_runner_owns_git_and_acceptance(self):
+        # 2026-12-19 audit: repo rules made authors run git in a sandbox that cannot write .git; they also re-ran long suites.
+        r = self.invoke(extra=self.OPENCODE_FIRST[2:]); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        prompt = [c for c in self.launched() if c["tool"] == "codex" and "read-only" not in c["args"] and "prompt" in c][0]["prompt"]
+        self.assertIn("the runner owns git", prompt); self.assertIn("Do not run git fetch", prompt); self.assertIn("quick tests", prompt)
+    def test_codex_usage_limit_is_recorded_with_the_real_reset_time(self):
+        now = time.mktime((2026, 12, 8, 4, 0, 0, 0, 0, -1))
+        self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at 6:17 AM.", now))[3:5], (6, 17))
+        self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at 3:05 AM", now))[2:5], (9, 3, 5))  # already past today: tomorrow
+        self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at 12:30 PM", now))[3], 12)
+        self.assertIsNone(dispatch.quota_reset_epoch("no time here", now))
+        with mock.patch.object(dispatch, "run") as r:
+            self.assertFalse(dispatch.note_codex_quota("all fine")); r.assert_not_called()
+            self.assertTrue(dispatch.note_codex_quota("You've hit your usage limit. try again at 6:17 AM."))
+            self.assertIn("fail", r.call_args.args[0]); self.assertIn("--until", r.call_args.args[0])
+    def test_pools_fail_until_sets_cooldown_and_expiry_leaves_preflight_that_run_accepts(self):
+        state = self.root / "p-until.json"; old = (pools.STATE, pools.LOCK)
+        try:
+            pools.STATE, pools.LOCK = str(state), str(state) + ".lock"
+            soon = int(time.time()) + 600
+            self.assertEqual(pools.main(["fail", "codex", "usage", "limit", "--until", str(soon)]), 0)
+            v = json.loads(state.read_text(encoding="utf-8"))["codex"]; self.assertEqual(v["until"], soon); self.assertTrue(v["cooled"])
+            v["until"] = time.time() - 1; state.write_text(json.dumps({"codex": v, "opencode": pools.fresh_pool(), "tasks": {}}), encoding="utf-8")
+        finally:
+            pools.STATE, pools.LOCK = old
+        env = self.env(); env["DISPATCH_POOLS_STATE"] = str(state)
+        r = self.invoke(env=env); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # PREFLIGHT: the run goes ahead as the live check
+        self.assertFalse(json.loads(state.read_text(encoding="utf-8"))["codex"]["cooled"])  # and its success clears the cooldown
     def test_agy_event_never_passes_empty_or_denied_runs(self):
         for out in ('{"status":"SUCCESS","response":""}', '{"status":"SUCCESS","response":"x","denied_actions":[{"a":1}]}', '{"status":"ERROR","response":"x"}', "no json"):
             with self.assertRaises(dispatch.DispatchError):

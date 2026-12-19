@@ -135,7 +135,7 @@ Workers never get Git or GitHub credentials. Free workers get an isolated copy o
 ## Tests
 
 ```bash
-python -m unittest test_dispatch     # 160 tests, all with fake CLIs; no network or quota used
+python -m unittest test_dispatch     # 163 tests, all with fake CLIs; no network or quota used
 ```
 
 ## Status

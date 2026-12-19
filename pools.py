@@ -4,7 +4,7 @@ Usage:
   python pools.py status                 pools + open tasks (read-only)
   python pools.py wt <agent> [repo]      find a FREE fixed pool worktree <agent>-work-N (read-only); run BEFORE any git worktree add
   python pools.py ok <pool> [tokens]     successful run; clears an expired cooldown (= pre-flight passed)
-  python pools.py fail <pool> [text...]  failure; quota/429/rate text -> COOLDOWN, auth/outage text -> DOWN
+  python pools.py fail <pool> [text...] [--until <epoch>]  failure; quota/429/rate text -> COOLDOWN (until the given reset time, else the default), auth/outage text -> DOWN
   python pools.py reset <pool>           clear COOLDOWN/DOWN after a passing pre-flight
   python pools.py start <task-id> <pool> <goal...>   register a launched job (id must be new)
   python pools.py done <task-id> <state> [note...]   PASS/FAIL/TIMEOUT/BLOCKED/... closes it;
@@ -310,11 +310,18 @@ def main(a):
                     v['cooled'] = False
                     v['last'] = ''
             elif cmd == 'fail':
-                text = SECRET_RE.sub('[redacted]', ' '.join(a[2:]))
+                words = list(a[2:])
+                reset = None
+                if '--until' in words:  # real reset time (epoch) parsed from the tool's own message; never earlier than now, at most 7 days out
+                    i = words.index('--until')
+                    if i + 1 < len(words) and words[i + 1].isdigit():
+                        reset = min(max(int(words[i + 1]), time.time()), time.time() + 7 * 86400)
+                    del words[i:i + 2]
+                text = SECRET_RE.sub('[redacted]', ' '.join(words))
                 v['fails'] += 1
                 v['last'] = text[:80]
                 if QUOTA_RE.search(text):
-                    v['until'], v['cooled'] = time.time() + COOLDOWN[p], True
+                    v['until'], v['cooled'] = reset or time.time() + COOLDOWN[p], True
                 elif DOWN_RE.search(text):
                     v['until'], v['cooled'] = FAR, True
             elif cmd == 'reset':
