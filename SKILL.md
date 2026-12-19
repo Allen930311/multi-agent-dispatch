@@ -5,7 +5,7 @@ description: Coordinate multi-agent work in any repo - the Owner may name who do
 
 # Multi-agent dispatch
 
-Version 4.10.0 (2026-12-19). The same number is in `VERSION` and `dispatch.py --version`; every copy of this skill must match it.
+Version 4.10.1 (2026-12-19). The same number is in `VERSION` and `dispatch.py --version`; every copy of this skill must match it.
 
 **agy is usable again (v4.10.0, 2026-12-19).** The official FAQ and Antigravity Additional Terms section 6 now permit running the unmodified `agy -p` as a tool or subagent of another harness. Use `dispatch.py ask --pool agy` (read-only), `--author agy` (accept-edits in the worktree) and `--reviewer agy` (read-only diff review); the default model is `gemini-helium-medium` (`--model agy=<name>` to change, see `agy models`). Never read or reuse agy's OAuth credentials, never modify its runtime, never use `--dangerously-skip-permissions`, never share the login with other people. Repo policy (`no_free_pools`, `free_pool_deny`) and the secret scan still apply because the input goes to Google. Details and sources: [agy.md](references/agy.md).
 

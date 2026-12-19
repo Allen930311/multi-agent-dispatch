@@ -104,7 +104,7 @@ class ScopeDecisionError(DispatchError):
     """An author touched files outside --allowed/--may-touch; its patch is kept for the coordinator."""
 class BaselineFailedError(DispatchError):
     """The acceptance command does not pass on the unchanged base, so it cannot judge an author's change. No author runs."""
-VERSION = "4.10.0"
+VERSION = "4.10.1"
 # Windows file locks, denied temp folders and full disks fail the acceptance command without saying anything about the change.
 ENV_FAILURE = re.compile(r"(?i)WinError (5|32|145)\b|PermissionError|being used by another process|Access is denied|basetemp|No space left on device|\[Errno 28\]")
 # The acceptance command itself is wrong: it ran no tests, got bad arguments, or points at a temp path that does not exist.
@@ -722,7 +722,30 @@ def author(pool, args, prompt, taskdir, outdir, stage, policy, resume=None):
     else:
         cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "-s", "workspace-write", "-m", model, "-c", "model_reasoning_effort=" + codex_effort(), "-C", str(wt), "--skip-git-repo-check", "--add-dir", str(taskdir), "-")
     code, seconds, out = execute(cmd, wt, outdir / (stage + ".log"), codex_stage_timeout(codex_effort()), prompt, idle=codex_idle_timeout())
+    note_codex_quota(out)
     return code, seconds, out, model
+QUOTA_TEXT = re.compile(r"(?i)you.ve hit your usage limit|usage limit reached")
+QUOTA_RESET = re.compile(r"(?i)try again at (\d{1,2}):(\d{2})\s*([AP]M)")
+def quota_reset_epoch(out, now=None):
+    """Epoch of the reset time Codex printed ('try again at 6:17 AM', local time), the next such moment after now; None when the text has none."""
+    match = QUOTA_RESET.search(out)
+    if not match:
+        return None
+    now = now or time.time()
+    hour, minute, mer = int(match.group(1)) % 12, int(match.group(2)), match.group(3).upper()
+    hour += 12 if mer == "PM" else 0
+    t = time.localtime(now)
+    epoch = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, minute, 0, 0, 0, -1))
+    return epoch if epoch > now else epoch + 86400
+def note_codex_quota(out):
+    """Record a Codex usage limit in pools.json right away, with the real reset time when Codex printed one (else the 5 h default), so the next
+    run does not start into the same wall. After the time passes the pool is PREFLIGHT: the next run goes ahead as a live check and a success clears it."""
+    if not QUOTA_TEXT.search(out):
+        return False
+    until = quota_reset_epoch(out)
+    cmd = [sys.executable, str(ROOT / "pools.py"), "fail", "codex", "usage limit reached"] + (["--until", str(int(until))] if until else [])
+    run(cmd, timeout=15, check=False)
+    return True
 def codex_thread_id(out):
     """thread_id of the last thread.started event: a later fix can resume that Codex session."""
     thread = None
@@ -791,6 +814,10 @@ def codex_idle_timeout():
 FIX_RULES = ("Each finding is one example of a rule the change gets wrong. Fix the rule, not only the quoted input: find the other inputs and paths that break the same rule "
              "(boundaries, ties, empty or missing values, ordering) and fix them too. For each rule add a table-driven test covering the quoted scenario and those variants, "
              "in a test file you are allowed to change. Do not change unrelated code. Run only tests that cover the files you change, not the full suite.")
+# Source: 2026-12-19 audit of the 15 v4.9.0 runs that ended "all authors failed or returned no diff": repo AGENTS.md rules ("git fetch", "create a branch")
+# made Codex run git inside a sandbox that cannot write the shared .git (4 runs), and authors re-ran long test suites that the runner runs anyway (6 runs hit the 2700 s cap).
+AUTHOR_RUNNER_RULES = ("\n\nRunner rules (they override any repository rule about branches, fetching or committing): the runner owns git. Do not run git fetch, pull, checkout, switch, branch, commit, "
+                       "stash or reset, and do not change HEAD; only edit files in the current worktree. Keep each file's existing line endings and encoding. Do not run the full test suite more than once.")
 def fix_prompt(prompt, findings):
     return prompt + "\nAddress these review findings:\n" + json.dumps(findings, ensure_ascii=False) + "\n" + FIX_RULES
 
@@ -838,6 +865,7 @@ def codex_review(wt, base, sha, prompt, outdir, stage, effort="medium", prior=No
     model = codex_model()
     cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "--output-schema", str(schema), "-s", "read-only", "-m", model, "-c", "model_reasoning_effort=" + effort, "-C", str(wt), "--skip-git-repo-check", "-")
     code, seconds, out = execute(cmd, wt, outdir / (stage + ".log"), codex_stage_timeout(effort), content, env=safe_worker_env(outdir / "gh-config-empty"), idle=codex_idle_timeout())
+    note_codex_quota(out)
     final = None
     for line in out.splitlines():
         try:
@@ -1398,7 +1426,7 @@ def main(argv=None):
         hardlinks(a.wt, allowed)
         pool_status = pools_status()
         pools = author_plan(a.lane, requested, a.reviewer, policy)
-        available = [x for x in pools if x in REVIEW_UNTRACKED or pool_status.get(x) == "AVAILABLE"]
+        available = [x for x in pools if x in REVIEW_UNTRACKED or pool_status.get(x) == "AVAILABLE" or x == "codex" and pool_status.get(x) == "PREFLIGHT"]  # Codex only: PREFLIGHT = cooldown over, this run is the live check; a free pool in PREFLIGHT stays skipped
         summary["pool_skips"] = {x: pool_status[x] for x in pools if x not in available}
         if a.lane == "high" and not requested and "codex" not in available:
             raise DispatchError("environment unavailable: required Codex pool is " + pool_status.get("codex", "UNKNOWN"))
@@ -1406,7 +1434,7 @@ def main(argv=None):
         if not pools:
             raise DispatchError("environment unavailable: requested author pool is " + ",".join(summary["pool_skips"].values()))
         gate = a.reviewer or "codex"
-        if gate in WORKERS and pool_status.get(gate) != "AVAILABLE":
+        if gate in WORKERS and pool_status.get(gate) != "AVAILABLE" and not (gate == "codex" and pool_status.get(gate) == "PREFLIGHT"):
             raise DispatchError("environment unavailable: no available author pool" if not requested and not a.reviewer else "environment unavailable: reviewer " + gate + " is " + pool_status.get(gate, "UNKNOWN"))
         ledger = load_pool_state()
         if a.task_id in ledger.get("tasks", {}):
@@ -1424,7 +1452,7 @@ def main(argv=None):
         prompt = a.prompt.read_text(encoding="utf-8")
         if summary.get("may_touch_default"):
             prompt += chr(10) * 2 + "Project defaults also permit changes to: " + ", ".join(summary["may_touch_default"]["paths"]) + ". Touch them only where this task needs it (required doc sync, tests of the changed code); reviewers: flag any change there that does not serve this task." + chr(10)
-        author_prompt = prompt + "\n\nAcceptance command the runner will run from the worktree root after you finish:\n" + a.accept + "\nMake it pass. You may run it, or the tests that cover the files you change."
+        author_prompt = prompt + AUTHOR_RUNNER_RULES + "\n\nAcceptance command the runner will run from the worktree root after you finish:\n" + a.accept + "\nMake it pass. Run only the quick tests that cover the files you change; the runner runs the full acceptance command itself."
         author_pool = None
         register_task(a.task_id, "dispatch", prompt[:100])
         # Baseline: the acceptance command must pass on the unchanged base before any author is paid. Of 37 acceptance
@@ -1747,7 +1775,7 @@ def main(argv=None):
                     pathlib.Path(os.environ.get("DISPATCH_POOLS_STATE", str(ROOT / "pools.json"))).write_text(json.dumps(state), encoding="utf-8")
                     for pool in WORKERS:
                         tokens = sum(s.get("tokens", 0) for s in summary["stages"] if s.get("pool") == pool)
-                        if any(s.get("pool") == pool and s.get("stage") in {"author", "fix"} for s in summary["stages"]):
+                        if any(s.get("pool") == pool and s.get("stage") in {"author", "fix", "review"} for s in summary["stages"]):
                             run([sys.executable, str(ROOT / "pools.py"), "ok", pool, str(tokens)], timeout=15, check=False)
             except Exception as ledger_error:
                 summary["not_verified"].append("ledger close failed: " + str(ledger_error))
