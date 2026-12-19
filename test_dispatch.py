@@ -55,6 +55,8 @@ class Fixture(unittest.TestCase):
         self.opencode = self.stub("opencode", self.opencode_script())
         self.gh = self.stub("gh", self.gh_script())
         self.claude = self.stub("claude", self.claude_script())
+        runs_guard = mock.patch.dict(os.environ, {"DISPATCH_RUNS_LOG": str(self.root / "runs.jsonl")})
+        runs_guard.start(); self.addCleanup(runs_guard.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -94,8 +96,11 @@ if os.environ.get("CODEX_MODE")=="tokens": print(json.dumps({"total_tokens":1670
 
     def agy_script(self):
         return '''import json,os,pathlib,subprocess,sys
-args=sys.argv[1:]; settings=args[args.index("--settings")+1] if "--settings" in args else ""; pathlib.Path(os.environ["STUB_LOG"]).open("a",encoding="utf-8").write(json.dumps({"tool":"agy","args":args,"settings":json.loads(pathlib.Path(settings).read_text()) if settings and pathlib.Path(settings).exists() else None,"cwd":os.getcwd(),"env":{k:v for k,v in os.environ.items() if "TOKEN" in k}})+"\\n")
-pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("agy change\\n",encoding="utf-8")
+args=sys.argv[1:]; settings=args[args.index("--settings")+1] if "--settings" in args else ""; mode=args[args.index("--mode")+1] if "--mode" in args else ""
+pathlib.Path(os.environ["STUB_LOG"]).open("a",encoding="utf-8").write(json.dumps({"tool":"agy","args":args,"settings":json.loads(settings) if settings.startswith("{") else None,"cwd":os.getcwd(),"env":{k:v for k,v in os.environ.items() if "TOKEN" in k}})+"\\n")
+if mode=="accept-edits": pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("agy change\\n",encoding="utf-8")
+reply='{"findings":[]}' if "REVIEW.md" in args[args.index("-p")+1] else "agy answer"
+print(json.dumps({"status":"SUCCESS","response":reply,"usage":{"total_tokens":7}}))
 '''
 
     def opencode_script(self):
@@ -132,7 +137,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
     def env(self, **extra):
         return dict(os.environ, DISPATCH_TEST_MODE="1", DISPATCH_WORKTREES_ROOT=str(self.wt.parent),
                     DISPATCH_TEST_WORKTREES_ROOT=str(self.wt.parent), DISPATCH_TMP_ROOT=str(self.tmproot), DISPATCH_POOLS_STATE=str(self.root / "pools.json"),
-                    DISPATCH_CODEX_MODEL="gpt-6.1-luna", DISPATCH_CODEX=str(self.codex),
+                    DISPATCH_RUNS_LOG=str(self.root / "runs.jsonl"), DISPATCH_CODEX_MODEL="gpt-6.1-luna", DISPATCH_CODEX=str(self.codex),
                     DISPATCH_AGY=str(self.agy), DISPATCH_OPENCODE=str(self.opencode), DISPATCH_GH=str(self.gh), DISPATCH_CLAUDE=str(self.claude), CLAUDECODE="1",
                     DISPATCH_STUB_WT=str(self.wt), STUB_WT=str(self.wt), STUB_BARE=str(self.bare), STUB_LOG=str(self.log), STUB_HUNG_PID=str(self.root / "hung.pid"), GH_CREATE_COUNT=str(self.root / "gh-count"), GH_TOKEN="secret",
                     **extra)
@@ -151,15 +156,21 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
     def launched(self):
         return [json.loads(x) for x in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
 
+    # v4.8.0 runs the acceptance command on the unchanged base first. A command meant to fail after the change
+    # starts with this guard so it is green on the base and runs the rest only once base.txt has changed.
+    GREEN_ON_BASE = "import pathlib, sys; pathlib.Path('base.txt').read_text().strip() == 'base' and sys.exit(0); "
+    # v4.8.0 authors with Codex unless told otherwise; tests about OpenCode ask for it first.
+    OPENCODE_FIRST = ("--author", "opencode", "--author", "codex")
+
     def test_full_fallthrough(self):
-        r = self.invoke(env=self.env(OPENCODE_MODE="fail"))
+        r = self.invoke(extra=self.OPENCODE_FIRST, env=self.env(OPENCODE_MODE="fail"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         names = [x["tool"] for x in self.launched()]
         self.assertLess(names.index("opencode"), names.index("codex"))
         self.assertNotIn("agy", names)
 
     def test_empty_author_falls_through(self):
-        r = self.invoke(env=self.env(OPENCODE_MODE="empty"))
+        r = self.invoke(extra=self.OPENCODE_FIRST, env=self.env(OPENCODE_MODE="empty"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.summary()["author"], "codex")
 
@@ -182,7 +193,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
 
     def test_opencode_isolated_folder_has_no_git_and_only_allowed_files(self):
         # The worker cwd is checked by the actual stub's absence of repository metadata.
-        r = self.invoke(extra=("--no-pr",))
+        r = self.invoke(extra=("--no-pr",) + self.OPENCODE_FIRST)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         item = next(x for x in self.launched() if x["tool"] == "opencode")
         self.assertNotIn(".git", item["files"])
@@ -190,7 +201,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertIn("--dir", item["args"]); self.assertEqual(item["pwd"], item["launch"]); self.assertEqual(item["oldpwd"], item["launch"])
 
     def test_opencode_isolation_breach_discards_and_records_paths(self):
-        r = self.invoke(env=self.env(OPENCODE_MODE="breach"))
+        r = self.invoke(extra=self.OPENCODE_FIRST, env=self.env(OPENCODE_MODE="breach"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         stage = next(x for x in self.summary()["stages"] if x.get("pool") == "opencode" and x.get("stage") == "author")
         self.assertTrue(stage["isolation_breach"]); self.assertEqual(stage["reason"], "isolation breach")
@@ -207,13 +218,13 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertTrue(result["isolation_breach"]); self.assertEqual(result["reason"], "isolation breach")
 
     def test_opencode_link_rejected(self):
-        r = self.invoke(env=self.env(OPENCODE_MODE="link"))
+        r = self.invoke(extra=self.OPENCODE_FIRST, env=self.env(OPENCODE_MODE="link"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         stage = next(x for x in self.summary()["stages"] if x.get("pool") == "opencode")
         self.assertTrue(stage["isolation_breach"]); self.assertTrue(stage["offending_paths"])
 
     def test_opencode_out_of_scope_return_rejected(self):
-        r = self.invoke(env=self.env(OPENCODE_MODE="out"))
+        r = self.invoke(extra=self.OPENCODE_FIRST, env=self.env(OPENCODE_MODE="out"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         stage = next(x for x in self.summary()["stages"] if x.get("pool") == "opencode")
         self.assertIn("out-of-scope", stage["error"])
@@ -302,7 +313,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
     def test_worker_commit_detected(self):
         r = self.invoke("high", env=self.env(CODEX_MODE="commit"))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("worker-made commit", self.summary()["stages"][0]["error"])
+        self.assertIn("worker-made commit", next(x for x in self.summary()["stages"] if x.get("stage") == "author")["error"])
 
     def test_remote_default_branch_unchanged_and_branch_not_default(self):
         r = self.invoke()
@@ -317,7 +328,8 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.git(self.primary, "push", "origin", "HEAD:refs/heads/test-next")
         r = self.invoke("high", env=self.env(CHANGE_DEFAULT_TO=next_sha))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("default branch changed", self.summary()["error"])
+        self.assertIn("default branch moved and our change conflicts with it", self.summary()["error"])  # was "default branch changed" until 2026-12-05 (integrate_moved_main)
+        self.assertEqual(self.summary()["main_moved"]["result"], "CONFLICT")
 
     def test_no_pr(self):
         r = self.invoke(extra=("--no-pr",))
@@ -410,6 +422,34 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertEqual(self.summary("case2")["state"], "NEEDS_SCOPE_DECISION")
         self.assertEqual(self.status(), "")
 
+    def test_seed_patch_that_deletes_an_allowed_file_is_committed(self):
+        self.git(self.primary, "rm", "-q", "base.txt")
+        patch = self.root / "delete.patch"
+        patch.write_text(self.git(self.primary, "diff", "--cached") + "\n", encoding="utf-8")
+        self.git(self.primary, "reset", "-q", "--hard", "HEAD")
+        r = self.invoke(extra=["--author", "codex", "--reviewer", "none", "--seed-patch", str(patch)])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.summary()["state"], "PASS_UNREVIEWED")
+        self.assertNotIn("base.txt", self.git(self.wt, "ls-files"))
+        self.assertIn("D\tbase.txt", self.git(self.wt, "show", "--name-status", "--format=", "HEAD"))
+
+    def test_preflight_errors_say_how_to_fix(self):
+        r = self.invoke(wt="codex-work-1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--wt folder does not exist", r.stdout + r.stderr)
+        self.assertIn("--wt auto", r.stdout + r.stderr)
+        (self.wt / "left.txt").write_text("x\n", encoding="utf-8")
+        r = self.invoke(task="dirty")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("1 leftover path(s): left.txt", r.stdout + r.stderr)
+        (self.wt / "left.txt").unlink()
+        patch = self.root / "stale.patch"
+        patch.write_text("--- a/base.txt\n+++ b/base.txt\n@@ -1 +1 @@\n-something else\n+new\n", encoding="utf-8")
+        r = self.invoke(task="stale", extra=["--author", "codex", "--reviewer", "none", "--seed-patch", str(patch)])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("pass --base <that commit>", self.summary("stale")["error"])
+        self.assertEqual(self.status(), "")
+
     def test_stray_out_of_scope_file_does_not_block_next_author(self):
         r = self.invoke(extra=["--author", "codex", "--author", "claude-haiku"], env=self.env(CODEX_MODE="extra"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -420,20 +460,41 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
 
     def test_accept_environment_error_retries_once_then_passes(self):
         marker = (self.root / "lock-once").as_posix()
-        cmd = "python -c \"import pathlib, sys; p = pathlib.Path('%s'); first = not p.exists(); p.write_text('x'); print('PermissionError: [WinError 32] in use' if first else 'ok'); sys.exit(1 if first else 0)\"" % marker
+        cmd = ("python -c \"" + self.GREEN_ON_BASE + "p = pathlib.Path('%s'); first = not p.exists(); p.write_text('x'); print('PermissionError: [WinError 32] in use' if first else 'ok'); sys.exit(1 if first else 0)\"") % marker
         r = self.invoke(accept=cmd, extra=["--reviewer", "none"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.out / "case" / "accept_retry.log").exists())
 
     def test_accept_environment_error_twice_is_environment_error_with_recover_patch(self):
-        r = self.invoke(accept="python -c \"import sys; print('PermissionError: [WinError 32] in use'); sys.exit(1)\"", extra=["--reviewer", "none"])
+        r = self.invoke(accept="python -c \"" + self.GREEN_ON_BASE + "print('PermissionError: [WinError 32] in use'); sys.exit(1)\"", extra=["--reviewer", "none", *self.OPENCODE_FIRST])
         self.assertNotEqual(r.returncode, 0)
         s = self.summary()
         self.assertEqual(s["state"], "ENVIRONMENT_ERROR")
         self.assertIn("+opencode change", pathlib.Path(s["recover_patch"]).read_text(encoding="utf-8"))
 
+    def test_misconfigured_accept_is_environment_error_without_fix_or_retry(self):
+        outputs = ["no tests ran in 0.00s", "ERROR: file or directory not found: or", "Ran 0 tests in 0.000s",
+                   "E   FileNotFoundError: [WinError 3] path missing: C:/Users/x/_tmp/job/pt"]
+        for i, text in enumerate(outputs):
+            task = "mis%d" % i
+            self.git(self.wt, "switch", "--detach", "origin/trunk")
+            r = self.invoke("high", task=task, accept=("python -c \"" + self.GREEN_ON_BASE + "print(%r); sys.exit(5)\"") % text)
+            self.assertNotEqual(r.returncode, 0)
+            s = self.summary(task)
+            self.assertEqual(s["state"], "ENVIRONMENT_ERROR", text)
+            self.assertIn("acceptance command misconfigured", s["error"])
+            self.assertFalse(any(x.get("stage") == "accept_fix" for x in s["stages"]), text)
+            self.assertFalse((self.out / task / "accept_retry.log").exists())
+            self.assertTrue(s.get("recover_patch"))
+
+    def test_misconfig_pattern_ignores_output_of_the_code_under_test(self):
+        for text in ("mytool: error: unrecognized arguments: --x", "AssertionError: 'no tests ran' in output", "  stdout: Ran 0 testsuites"):
+            self.assertIsNone(dispatch.ACCEPT_MISCONFIG.search(text), text)
+        for text in ("__main__.py: error: unrecognized arguments: -z", "============ no tests ran in 0.01s ============", "no tests ran in 1.79s"):
+            self.assertIsNotNone(dispatch.ACCEPT_MISCONFIG.search(text), text)
+
     def test_real_test_failure_is_not_retried(self):
-        r = self.invoke(accept="python -c \"import sys; print('AssertionError: 1 != 2'); sys.exit(1)\"", extra=["--reviewer", "none"])
+        r = self.invoke(accept="python -c \"" + self.GREEN_ON_BASE + "print('AssertionError: 1 != 2'); sys.exit(1)\"", extra=["--reviewer", "none"])
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.summary()["state"], "FAIL")
         self.assertFalse((self.out / "case" / "accept_retry.log").exists())
@@ -451,11 +512,11 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_accept_tracked_mutation_fails(self):
-        r = self.invoke(accept="echo bad > base.txt")
+        r = self.invoke(accept="python -c \"" + self.GREEN_ON_BASE + "pathlib.Path('base.txt').write_text('bad')\"")
         self.assertNotEqual(r.returncode, 0)
 
     def test_accept_mutation_with_codex_author_gets_no_fix(self):
-        r = self.invoke("high", accept="echo bad > base.txt")
+        r = self.invoke("high", accept="python -c \"" + self.GREEN_ON_BASE + "pathlib.Path('base.txt').write_text('bad')\"")
         self.assertNotEqual(r.returncode, 0)
         s = self.summary()
         self.assertEqual(s["state"], "FAIL")
@@ -463,7 +524,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertFalse(any("The acceptance command failed" in x["prompt"] for x in self.launched() if x["tool"] == "codex"))
 
     def test_accept_failure_goes_back_to_author_then_passes(self):
-        accept = "python -c \"import pathlib, sys; ok = pathlib.Path('base.txt').read_text().startswith('accept fixed'); print('AssertionError: base.txt not fixed'); sys.exit(0 if ok else 1)\""
+        accept = "python -c \"" + self.GREEN_ON_BASE + "ok = pathlib.Path('base.txt').read_text().startswith('accept fixed'); print('AssertionError: base.txt not fixed'); sys.exit(0 if ok else 1)\""
         r = self.invoke("high", accept=accept)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         s = self.summary()
@@ -475,7 +536,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertLess(stages.index("accept_fix"), stages.index("review"))
 
     def test_accept_keeps_failing_after_two_fixes_ends_fail(self):
-        r = self.invoke("high", accept="python -c \"import sys; print('AssertionError: never passes'); sys.exit(1)\"")
+        r = self.invoke("high", accept="python -c \"" + self.GREEN_ON_BASE + "print('AssertionError: never passes'); sys.exit(1)\"")
         self.assertNotEqual(r.returncode, 0)
         s = self.summary()
         self.assertEqual(s["state"], "FAIL")
@@ -489,7 +550,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.invoke(extra=["--author", "codex", "--reviewer", "none"], env=self.env(CODEX_MODE="extra"))
         patch = pathlib.Path(self.summary()["out_of_scope"][0]["patch"])
         self.git(self.wt, "switch", "--detach", "origin/trunk")
-        r = self.invoke("high", task="case2", accept="python -c \"import sys; print('AssertionError: nope'); sys.exit(1)\"",
+        r = self.invoke("high", task="case2", accept="python -c \"" + self.GREEN_ON_BASE + "print('AssertionError: nope'); sys.exit(1)\"",
                         extra=["--author", "codex", "--may-touch", "tests", "--seed-patch", str(patch)], env=self.env(CODEX_MODE="fail"))
         self.assertNotEqual(r.returncode, 0)
         s = self.summary("case2")
@@ -502,7 +563,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         patch = pathlib.Path(self.summary()["out_of_scope"][0]["patch"])
         self.git(self.wt, "switch", "--detach", "origin/trunk")
         before = len(self.launched())
-        r = self.invoke("low", task="case2", accept="python -c \"import sys; print('AssertionError: nope'); sys.exit(1)\"",
+        r = self.invoke("low", task="case2", accept="python -c \"" + self.GREEN_ON_BASE + "print('AssertionError: nope'); sys.exit(1)\"",
                         extra=["--may-touch", "tests", "--seed-patch", str(patch)])
         self.assertNotEqual(r.returncode, 0)
         fixes = [x for x in self.summary("case2")["stages"] if x.get("stage") == "accept_fix"]
@@ -588,32 +649,75 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertIn("model_reasoning_effort=max", maximum)
 
     def test_codex_stage_timeout_mapping_and_fix_prompt(self):
-        self.assertEqual([dispatch.codex_stage_timeout(x) for x in ("medium", "high", "xhigh", "max", "other")], [900, 900, 1200, 1800, 900])
-        prompt = dispatch.fix_prompt("task", [{"file": "a.py"}])
-        self.assertIn("Keep the change minimal and targeted at these findings", prompt)
-        self.assertIn("Run only tests that cover the files you change, not the full suite", prompt)
+        self.assertEqual([dispatch.codex_stage_timeout(x) for x in ("medium", "high", "xhigh", "max", "other")], [2700, 2700, 3600, 3600, 2700])
+        for prompt in (dispatch.fix_prompt("task", [{"file": "a.py"}]), dispatch.resume_fix_prompt([{"file": "a.py"}])):
+            self.assertIn("Fix the rule, not only the quoted input", prompt)
+            self.assertIn("table-driven test", prompt)
+            self.assertIn("Run only tests that cover the files you change, not the full suite", prompt)
+            self.assertNotIn("Keep the change minimal", prompt)
 
-    def test_author_uses_effort_timeout_and_claude_stays_at_900(self):
+    def test_author_uses_effort_timeout_with_idle_and_claude_stays_at_900(self):
         args = type("Args", (), {"wt": self.wt})()
         with mock.patch.dict(os.environ, {"DISPATCH_TEST_MODE": "1", "DISPATCH_CODEX_MODEL": "gpt-test-luna", "DISPATCH_CODEX_EFFORT": "max"}), mock.patch.object(dispatch, "execute", return_value=(0, 0.1, "")) as execute:
             dispatch.author("codex", args, "task", self.root, self.out, "fix", {})
-            self.assertEqual(execute.call_args.args[3], 1800)
+            self.assertEqual(execute.call_args.args[3], 3600)
+            self.assertEqual(execute.call_args.kwargs["idle"], dispatch.CODEX_IDLE_SECONDS)
         with mock.patch.dict(os.environ, {"DISPATCH_TEST_MODE": "1", "DISPATCH_CODEX_MODEL": "gpt-test-luna", "DISPATCH_CODEX_EFFORT": "medium"}), mock.patch.object(dispatch, "execute", return_value=(0, 0.1, "")) as execute:
             dispatch.author("codex", args, "task", self.root, self.out, "author", {})
-            self.assertEqual(execute.call_args.args[3], 900)
+            self.assertEqual(execute.call_args.args[3], 2700)
         with mock.patch.object(dispatch, "execute", return_value=(0, 0.1, "")) as execute, mock.patch.object(dispatch, "claude_model", return_value="haiku"):
             dispatch.author("claude-haiku", args, "task", self.root, self.out, "author", {})
             self.assertEqual(execute.call_args.args[3], 900)
+            self.assertIsNone(execute.call_args.kwargs.get("idle"))
 
-    def test_codex_max_review_uses_1800_second_timeout(self):
+    def test_codex_max_review_uses_3600_second_cap_and_idle(self):
         sha = self.git(self.wt, "rev-parse", "HEAD")
         stream = json.dumps({"type": "item.completed", "item": {"text": '{"findings":[]}'}})
         with mock.patch.dict(os.environ, {"DISPATCH_TEST_MODE": "1", "DISPATCH_CODEX_MODEL": "gpt-test-luna"}), mock.patch.object(dispatch, "execute", return_value=(0, 0.1, stream)) as execute:
             dispatch.codex_review(self.wt, "origin/trunk", sha, "review", self.out, "max-review", "max")
-            self.assertEqual(execute.call_args.args[3], 1800)
+            self.assertEqual(execute.call_args.args[3], 3600)
+            self.assertEqual(execute.call_args.kwargs["idle"], dispatch.CODEX_IDLE_SECONDS)
+
+    def test_codex_idle_floor_outside_test_mode(self):
+        with mock.patch.dict(os.environ, {"DISPATCH_TEST_MODE": "0", "DISPATCH_CODEX_IDLE": "5"}):
+            self.assertEqual(dispatch.codex_idle_timeout(), 60.0)
+        with mock.patch.dict(os.environ, {"DISPATCH_TEST_MODE": "0", "DISPATCH_CODEX_IDLE": "bad"}):
+            self.assertEqual(dispatch.codex_idle_timeout(), dispatch.CODEX_IDLE_SECONDS)
+
+    def test_execute_idle_keeps_a_worker_that_prints(self):
+        script = "import sys, time\nfor i in range(8):\n    print('tick', i, flush=True); time.sleep(0.25)\nprint(sys.stdin.read().strip())\n"
+        log = self.root / "idle-ok.log"
+        code, _, out = dispatch.execute([sys.executable, "-c", script], self.root, log, 30, "from-stdin", idle=1.0)
+        self.assertEqual(code, 0, out)
+        self.assertIn("tick 7", out); self.assertIn("from-stdin", out)
+        self.assertNotIn("[dispatch] worker stopped", out)
+        self.assertEqual(log.read_text(encoding="utf-8"), out)
+
+    def test_execute_idle_stops_a_silent_worker_and_keeps_its_output(self):
+        script = "import time\nprint('started', flush=True)\ntime.sleep(30)\n"
+        start = time.monotonic()
+        code, _, out = dispatch.execute([sys.executable, "-c", script], self.root, self.root / "idle-stop.log", 60, idle=0.8)
+        self.assertEqual(code, 124)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertIn("started", out)
+        self.assertIn("seconds without output", out)
+
+    def test_execute_idle_still_has_a_total_cap(self):
+        script = "import time\nwhile True:\n    print('x', flush=True); time.sleep(0.1)\n"
+        code, _, out = dispatch.execute([sys.executable, "-c", script], self.root, self.root / "idle-cap.log", 1.0, idle=5)
+        self.assertEqual(code, 124)
+        self.assertIn("seconds in total", out)
+
+    def test_silent_codex_author_is_stopped_by_idle_timeout(self):
+        r = self.invoke("high", env=self.env(CODEX_MODE="hang", DISPATCH_IDLE_TIMEOUT="0.5"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("seconds without output", (self.out / "case" / "author_codex.log").read_text(encoding="utf-8"))
+        pid = int((self.root / "hung.pid").read_text())
+        process_list = subprocess.run(["tasklist", "/FI", "PID eq " + str(pid)], capture_output=True).stdout.decode("utf-8", "replace")
+        self.assertNotIn(str(pid), process_list)
 
     def test_free_prescreen_uses_empty_opencode_folder_never_agy(self):
-        r = self.invoke(extra=["--prescreen"])
+        r = self.invoke(extra=["--prescreen", *self.OPENCODE_FIRST])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         items = self.launched()
         reader = next(x for x in items if x["tool"] == "opencode" and "free-reader" in x["args"])
@@ -635,6 +739,51 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
 
     def test_secret_bearer_detected(self):
         self.assertTrue(dispatch.SECRET.search("Authorization: Bearer opaque-token-value"))
+
+    def test_secret_scanner_excuses_names_code_and_placeholders_only(self):
+        excused = ["token=_STAGE_RUNNER_LOADER_TOKEN", "API_KEY=fake-key-value", "SECRET=fake-secret-value", "apiKey=secret-value",
+                   'secret=os.environ.get("X")', 'SECRET = re.compile(r"x")', 'token = os.environ["T"]', "token=self.api_token",
+                   # v4.8.0 allows these on purpose: a 12-character lower-case hex value and constant names are not key-shaped
+                   "token=abcdef012345", 'api_key="_STAGE_TOKEN_X"', "API_KEY=ABCD_EFGH_IJKL"]
+        caught = ["password = hunter2x", "token=ghp_abcdefghijklmnopqrstuvwxyz12",
+                  "password=Hunter2.Summer", "password=hunter2.summer", "password=SUPERSECRET1", "password=fake-Pa55word",
+                  "token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc",
+                  'secret=os.environ.get("X") or "ghp_abcdefghijklmnopqrstuvwxyz12"', "postgres://u:pw@host/db",
+                  "-----BEGIN RSA PRIVATE KEY-----", "AKIAABCDEFGHIJKLMNOP"]
+        for text in excused:
+            self.assertIsNone(dispatch.SECRET.search(text), text)
+        for text in caught:
+            self.assertIsNotNone(dispatch.SECRET.search(text), text)
+
+    def test_secret_scanner_judges_value_shape(self):
+        # audit 2026-11-13 section A and unseen cases; fake values are assembled here so this file holds no credential-shaped literal
+        gh = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"; sk = "sk-" + "ant-api03-" + "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe"
+        tg = "7312345678" + ":" + "AAHk3Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0"; aws = "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYzEXAMPLEKEY12"
+        pw = "Tr0ub4dor&3xK9!"; rnd = "Qm9" + "vK2xP7rT4wZ8nB5yH3jL6cF1"
+        passes = ["token = session_token", "password = new_password", "client = Client(token=refreshed_token, timeout=30)",
+                  "token: AuthenticationToken", 'token = os.environ["WQ_TOKEN"]', "password = getpass.getpass()", "api_key = self._api_key",
+                  'token = "abc123def456"  # fixture', "Set `token=<your token>` in the env file.", "token: YOUR_TELEGRAM_BOT_TOKEN",
+                  "token: ${{ secrets.GITHUB_TOKEN }}", "if token == expected_token:", "max_tokens=4096", "secret = payload_secret_field",
+                  'parser.add_argument("--token", default=default_token_path)', "columns = ['user', 'token', 'secret']", "token = 120000",
+                  "access_token = response.json()['access_token']", "api_key: str = Field(default=None)", "key = f'{prefix}_{name}'",
+                  "password = '********'", '"family_key": "momentum_vs_value_20261010"', '"key": "A_abc_d123"',
+                  'p.write_text("TELEGRAM_BOT_API_TOKEN=\\nTELEGRAM_CHAT_ID=1\\n")', "token = tokenizer.encode(text)"]
+        blocks = ['GH = "%s"' % gh, "TELEGRAM_BOT_TOKEN=" + tg, 'client = Anthropic(api_key="%s")' % sk, '{"user": "a", "password": "%s"}' % pw,
+                  "cfg = {'token': '%s'}" % sk, 'headers = {"x-api-key": "%s"}' % sk, 'headers = {"Authorization": "Bearer %s"}' % rnd,
+                  "aws_secret_access_key = " + aws, "URL = 'https://api.telegram.org/bot%s/sendMessage'" % tg, "db:\n  password: " + pw + pw,
+                  "DSN = 'postgres://app:Sup3rS3cret99@db.internal/prod'", "export OPENAI_API_KEY=" + rnd, "  token: " + rnd,
+                  "access_key = '%s'" % rnd, "SECRET_KEY = 'django-insecure-%s'" % rnd, "APP_PASSWORD=Example2026!",
+                  # kept on purpose: a password-shaped literal inside a test string looks exactly like a leaked one
+                  'self.assertEqual(mask("password=hunter2hunter2"), "password=***")']
+        self.assertEqual([t for t in passes if dispatch.SECRET.search(t)], [])
+        self.assertEqual([t[:40] for t in blocks if not dispatch.SECRET.search(t)], [])
+
+    def test_placeholder_secret_in_diff_is_committed(self):
+        (self.wt / "base.txt").write_text("API_KEY=fake-key-value\ntoken=_LOADER_TOKEN\n", encoding="utf-8")
+        self.assertFalse(dispatch.changed_secret_hit(self.wt, "origin/trunk"))
+        (self.wt / "base.txt").write_text("password = hunter2x\n", encoding="utf-8")
+        self.assertTrue(dispatch.changed_secret_hit(self.wt, "origin/trunk"))
+        self.git(self.wt, "checkout", "--", "base.txt")
 
     def test_p12_sensitive_name_detected(self):
         self.assertTrue(dispatch.SENSITIVE.search("certs/client.p12"))
@@ -685,7 +834,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         r = self.invoke()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse([x for x in self.summary()["stages"] if x.get("stage") == "prescreen"])
-        r = self.invoke(task="case2", extra=["--prescreen"])
+        r = self.invoke(task="case2", extra=["--prescreen", *self.OPENCODE_FIRST])
         self.assertTrue([x for x in self.summary("case2")["stages"] if x.get("stage") == "prescreen"])
 
     def test_codex_model_lookup_failure_is_environment_error(self):
@@ -713,10 +862,9 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
             pools.STATE, pools.LOCK = old_state, old_lock
 
     def test_pool_probes_use_approved_models_without_launching_real_tools(self):
-        with mock.patch.object(pools, "_run", return_value=(0, "OK")) as worker:
-            self.assertEqual(pools.probe(["agy"]), 2)
-            self.assertEqual(pools.live_probe("agy"), (False, "unknown pool"))
-            worker.assert_not_called()
+        with mock.patch.object(pools, "_run", return_value=(0, '{"status":"SUCCESS","response":"OK"}')) as worker, mock.patch.object(dispatch, "resolve_tool", return_value=["agy-stub"]):
+            self.assertEqual(pools.probe(["agy"]), 0)
+            self.assertEqual(pools.probe(["nosuchpool"]), 2)
         with mock.patch.object(pools, "_run", return_value=(0, "OK")) as worker, mock.patch.object(dispatch, "resolve_tool", return_value=["codex-stub"]), mock.patch.dict(os.environ, {"DISPATCH_TEST_MODE": "1", "DISPATCH_CODEX_MODEL": "gpt-test-luna"}):
             pools.live_probe("codex")
             self.assertIn("gpt-test-luna", worker.call_args.args[0])
@@ -779,7 +927,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
 
     def test_preflight_pool_is_skipped_and_required_codex_unavailable_fails(self):
         st={x:pools.fresh_pool() for x in pools.COOLDOWN}; st["tasks"]={}; st["opencode"]["cooled"]=True
-        (self.root/"pools.json").write_text(json.dumps(st)); r=self.invoke()
+        (self.root/"pools.json").write_text(json.dumps(st)); r=self.invoke(extra=self.OPENCODE_FIRST)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(self.summary()["pool_skips"]["opencode"],"PREFLIGHT")
         st["codex"]["cooled"]=True; (self.root/"pools.json").write_text(json.dumps(st)); r=self.invoke("high",task="codexdown")
         self.assertNotEqual(r.returncode,0); self.assertEqual(self.summary("codexdown")["state"],"ENVIRONMENT_ERROR")
@@ -809,6 +957,10 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
             self.assertEqual(dispatch.codex_model(), "gpt-6-luna")
         usage = (pathlib.Path(__file__).resolve().parent / "test_fixtures" / "codex-stream.jsonl").read_text(encoding="utf-8")
         self.assertGreater(dispatch.token_count(usage), 0)
+        # 2026-11-29: tool output in a Codex log had a line that is valid JSON but not an object,
+        # and nested keys that are not objects; counting it crashed a fix stage after its commit.
+        noisy = '"quoted tool output"\n[1, 2]\n7\n{"usage": "n/a", "info": "x", "item": null}\n' + json.dumps({"info": {"tokens": "x"}})
+        self.assertEqual(dispatch.token_count(noisy + "\n" + usage), dispatch.token_count(usage))
 
     def test_free_secret_scope_and_strict_names(self):
         (self.wt / "src").mkdir(); (self.wt / "src" / "inject_token.py").write_text("safe source", encoding="utf-8")
@@ -953,10 +1105,10 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         r = self.invoke(extra=["--author", "claude-haiku", "--reviewer", "claude-sonnet"], env=self.env(STUB_REVIEW=finding))
         self.assertNotEqual(r.returncode, 0); self.assertEqual(self.summary()["state"], "BLOCKED", self.summary().get("error"))
         stages = self.summary()["stages"]
-        # The same finding comes back in the verification round, so the loop stops instead of running a third review.
-        self.assertEqual(sum(s.get("stage") == "review" for s in stages), 2)
-        self.assertEqual([s["pool"] for s in stages if s.get("stage") == "fix"], ["claude-haiku"])
-        self.assertTrue(self.summary()["error"].startswith("review findings are not converging"))
+        # The same single finding comes back every round: the count never grows, so all three rounds run (v4.8.0).
+        self.assertEqual(sum(s.get("stage") == "review" for s in stages), 3)
+        self.assertEqual([s["pool"] for s in stages if s.get("stage") == "fix"], ["claude-haiku", "claude-haiku"])
+        self.assertIn("review findings remain after three rounds", self.summary()["error"])
         reviews = [c for c in self.launched() if c["tool"] == "claude" and "--json-schema" in c["args"]]
         self.assertTrue(all(pathlib.Path(c["cwd"]).resolve() != self.wt.resolve() for c in reviews))
 
@@ -988,13 +1140,21 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertIn("Fix diff", second)
         self.assertEqual([s["mode"] for s in self.summary()["stages"] if s.get("stage") == "review"], ["full", "verify"])
 
-    def test_review_stops_when_findings_do_not_converge(self):
-        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("second", origin="new")]))
+    def test_review_stops_when_findings_grow(self):
+        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("first", origin="unfixed"), self.finding("second", origin="new")]))
         summary = self.summary()
         self.assertEqual(summary["state"], "BLOCKED")
         self.assertTrue(summary["error"].startswith("review findings are not converging"))
         self.assertEqual(sum(s.get("stage") == "review" for s in summary["stages"]), 2)
         self.assertEqual(sum(s.get("stage") == "fix" for s in summary["stages"]), 1)
+
+    def test_review_equal_count_continues_to_round_three(self):
+        # v4.7 stopped here after two rounds; three replayed runs of this shape later passed (audit 2026-11-13).
+        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("second", origin="new")], []))
+        summary = self.summary()
+        self.assertEqual(summary["state"], "PASS", summary.get("error"))
+        self.assertEqual(sum(s.get("stage") == "review" for s in summary["stages"]), 3)
+        self.assertEqual(sum(s.get("stage") == "fix" for s in summary["stages"]), 2)
 
     def test_review_converging_reaches_round_three(self):
         r = self.invoke("high", env=self.review_env([self.finding("first"), self.finding("second")], [self.finding("first", origin="unfixed")], []))
@@ -1040,13 +1200,86 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertNotEqual(r.returncode, 0); self.assertIn("--final-max", self.summary()["error"]); self.assertEqual(self.launched(), [])
 
     def test_author_plan_rules(self):
-        self.assertEqual(dispatch.author_plan("low", [], None, {}), ["opencode", "codex"])
+        self.assertEqual(dispatch.author_plan("low", [], None, {}), ["codex"])  # v4.8.0: OpenCode only when named
+        self.assertEqual(dispatch.author_plan("low", ["opencode", "codex"], None, {}), ["opencode", "codex"])
         self.assertEqual(dispatch.author_plan("high", [], None, {}), ["codex"])
         self.assertEqual(dispatch.author_plan("high", ["claude-haiku"], "codex", {}), ["claude-haiku"])
         for requested, reviewer in ((["opencode"], "codex"), (["claude-haiku", "opencode"], None), (["opencode"], None)):
             with self.assertRaisesRegex(dispatch.DispatchError, "no_free_pools"):
                 dispatch.author_plan("high", requested, reviewer, {"no_free_pools": True})
         self.assertEqual(dispatch.author_plan("high", ["claude-haiku"], "claude-sonnet", {"no_free_pools": True}), ["claude-haiku"])
+
+    # --- v4.8.0 baseline check (2b) ---
+    def test_baseline_red_stops_before_any_author(self):
+        r = self.invoke(accept="python -c \"import sys; print('AssertionError: red before the change'); sys.exit(1)\"")
+        self.assertNotEqual(r.returncode, 0)
+        s = self.summary()
+        self.assertEqual(s["state"], "BASELINE_FAILED", s.get("error"))
+        self.assertIn("fails on the unchanged base (exit 1)", s["error"])
+        self.assertTrue(s["accept_log"].endswith("accept_baseline.log")); self.assertTrue(pathlib.Path(s["accept_log"]).is_file())
+        self.assertEqual([c["tool"] for c in self.launched() if c["tool"] in ("codex", "opencode", "claude")], [])
+        self.assertEqual([x["stage"] for x in s["stages"]], ["accept_baseline"])
+        self.assertEqual(self.git(self.wt, "status", "--porcelain"), "")
+
+    def test_baseline_that_writes_files_is_refused_and_slot_reset(self):
+        r = self.invoke(accept="python -c \"import pathlib; pathlib.Path('junk.txt').write_text('x')\"")
+        s = self.summary()
+        self.assertEqual(s["state"], "BASELINE_FAILED", s.get("error"))
+        self.assertIn("changes worktree files on the unchanged base", s["error"])
+        self.assertEqual(self.git(self.wt, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual([c for c in self.launched() if c["tool"] in ("codex", "opencode", "claude")], [])
+
+    def test_baseline_misconfigured_command_is_baseline_failed(self):
+        r = self.invoke(accept="python -c \"import sys; print('no tests ran in 0.00s'); sys.exit(5)\"")
+        s = self.summary()
+        self.assertEqual(s["state"], "BASELINE_FAILED", s.get("error"))
+        self.assertIn("does not run on the unchanged base", s["error"])
+        self.assertEqual([c for c in self.launched() if c["tool"] in ("codex", "opencode", "claude")], [])
+
+    def test_baseline_environment_error_stays_environment_error(self):
+        r = self.invoke(accept="python -c \"import sys; print('PermissionError: [WinError 32] in use'); sys.exit(1)\"")
+        s = self.summary()
+        self.assertEqual(s["state"], "ENVIRONMENT_ERROR", s.get("error"))
+        self.assertTrue((self.out / "case" / "accept_baseline_retry.log").exists())
+
+    def test_baseline_green_runs_first_then_the_normal_flow(self):
+        r = self.invoke("high")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        stages = self.summary()["stages"]
+        self.assertEqual(stages[0]["stage"], "accept_baseline"); self.assertEqual(stages[0]["result"], "OK")
+        self.assertLess(0, [x.get("stage") for x in stages].index("author"))
+
+    # --- v4.8.0 default author (2d) ---
+    def test_low_lane_without_author_never_launches_opencode(self):
+        r = self.invoke("low")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.summary()["author"], "codex")
+        self.assertNotIn("opencode", [c["tool"] for c in self.launched()])
+
+    # --- v4.8.0 runs.jsonl (2f) ---
+    def runs(self):
+        path = self.root / "runs.jsonl"
+        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_every_run_and_ask_appends_one_line_to_runs_log(self):
+        r = self.invoke("high", env=self.review_env([self.finding("first")], []))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [line] = self.runs()
+        self.assertEqual((line["state"], line["mode"], line["version"], line["task_id"], line["rounds"], line["reason"]), ("PASS", "run", dispatch.VERSION, "case", 2, ""))
+        self.assertEqual(line["author"], "codex"); self.assertGreater(line["seconds"], 0); self.assertIsInstance(line["tokens"], int)
+        self.git(self.wt, "switch", "--detach", "origin/trunk")
+        self.invoke(task="red", accept="python -c \"import sys; sys.exit(1)\"")
+        self.assertEqual(self.runs()[-1]["state"], "BASELINE_FAILED"); self.assertIn("unchanged base", self.runs()[-1]["reason"])
+        self.ask("--pool", "opencode", "--read", self.data(), env=self.env(OPENCODE_ASK="x"))
+        self.assertEqual((self.runs()[-1]["mode"], self.runs()[-1]["state"]), ("ask", "PASS"))
+        self.assertEqual(len(self.runs()), 3)
+
+    def test_runs_log_failure_does_not_change_the_result(self):
+        r = self.invoke("high", env=dict(self.env(), DISPATCH_RUNS_LOG=str(self.root)))  # a folder: the append fails
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary()
+        self.assertEqual(s["state"], "PASS")
+        self.assertTrue(any(x.startswith("runs.jsonl not written") for x in s["not_verified"]))
 
     def test_author_flag_uses_only_named_author_and_no_fallback(self):
         r = self.invoke(extra=["--author", "opencode"])
@@ -1093,23 +1326,33 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         r = self.invoke(); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.summary("case-2")["task_id_requested"], "case")
 
-    def test_agy_is_disabled_on_every_path(self):
-        # Antigravity terms section 6: an agent or script driving agy risks an account ban (2026-11-07).
-        self.assertNotIn("agy", dispatch.AUTHORS); self.assertNotIn("agy", dispatch.REVIEWERS); self.assertNotIn("agy", dispatch.FREE_POOLS)
+    def test_agy_is_usable_as_ask_author_and_reviewer(self):
+        # Official FAQ + Additional Terms section 6 (checked 2026-12-19): the unmodified `agy -p` may be called as a tool or subagent.
+        for pool in (dispatch.AUTHORS, dispatch.REVIEWERS):
+            self.assertIn("agy", pool)
+        self.assertNotIn("agy", dispatch.FREE_POOLS); self.assertIn("agy", dispatch.EXTERNAL_POOLS)
         with mock.patch.dict(os.environ, {"DISPATCH_AGY": str(self.agy)}):
-            for call in (lambda: dispatch.resolve_tool("agy", "DISPATCH_AGY"), lambda: dispatch.tool_cmd("agy", "DISPATCH_AGY", "-p", "x"),
-                         lambda: dispatch.author("agy", type("Args", (), {"wt": self.wt}), "x", self.root / "t", self.out, "a", {})):
-                with self.assertRaisesRegex(dispatch.DispatchError, "agy is disabled"):
-                    call()
-        with mock.patch.dict(os.environ, {"DISPATCH_CODEX": str(self.agy)}):  # another tool's override pointed at agy
-            with self.assertRaisesRegex(dispatch.DispatchError, "agy is disabled"):
-                dispatch.resolve_tool("codex", "DISPATCH_CODEX")
-        for extra in (["--author", "agy"], ["--reviewer", "agy"], ["--model", "agy=gemini-3.8-flash-medium"]):
-            r = self.invoke(extra=extra); self.assertEqual(r.returncode, 2, extra)
-        r = self.ask("--pool", "agy"); self.assertEqual(r.returncode, 2)
-        self.assertEqual([c for c in self.launched() if c["tool"] == "agy"], [])
-        skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("not supported", skill)
+            self.assertTrue(dispatch.resolve_tool("agy", "DISPATCH_AGY"))
+            cmd = dispatch.agy_cmd("plan", "x")
+        self.assertNotIn("--dangerously-skip-permissions", cmd); self.assertIn("--model", cmd)
+        r = self.ask("--pool", "agy"); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        call = [c for c in self.launched() if c["tool"] == "agy"][0]
+        self.assertEqual(call["args"][call["args"].index("--mode") + 1], "plan"); self.assertEqual((self.out / "q1" / "result.md").read_text(encoding="utf-8"), "agy answer")
+        with self.assertRaisesRegex(dispatch.DispatchError, "no_free_pools"):
+            dispatch.author_plan("high", ["agy"], None, {"no_free_pools": True})  # repo policy still keeps data away from Google
+        self.assertIn("is permitted under our Terms of Service", (ROOT / "references/agy.md").read_text(encoding="utf-8"))
+    def test_agy_author_and_agy_reviewer_run_a_full_dispatch(self):
+        r = self.invoke(extra=["--author", "agy", "--reviewer", "agy"]); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        modes = [c["args"][c["args"].index("--mode") + 1] for c in self.launched() if c["tool"] == "agy"]
+        self.assertEqual(modes, ["accept-edits", "plan"]); self.assertEqual(self.authors(), ["agy"])
+        author_call = [c for c in self.launched() if c["tool"] == "agy"][0]
+        self.assertIn(".git/", json.dumps(author_call["settings"]["permissions"]["deny"]))
+    def test_agy_event_never_passes_empty_or_denied_runs(self):
+        for out in ('{"status":"SUCCESS","response":""}', '{"status":"SUCCESS","response":"x","denied_actions":[{"a":1}]}', '{"status":"ERROR","response":"x"}', "no json"):
+            with self.assertRaises(dispatch.DispatchError):
+                dispatch.agy_text(out)
+        self.assertEqual(dispatch.agy_text('noise\n{"status":"SUCCESS","response":"ok"}'), "ok")
+        self.assertEqual(dispatch.agy_json_object('```json\n{"findings": []}\n```'), {"findings": []})
 
     def test_unpublished_content_policy_is_documented(self):
         skill=(ROOT/"SKILL.md").read_text(encoding="utf-8"); review=(ROOT/"references/review.md").read_text(encoding="utf-8")
@@ -1174,6 +1417,18 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         r = self.invoke(wt="auto", extra=("--repo", str(self.primary)), allow_extra=False, env=env, task="case2"); self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.summary("case2")["state"], "ENVIRONMENT_ERROR")
         self.assertIn("no free slot", self.summary("case2")["error"]); self.assertIn("in use by task other", self.summary("case2")["error"])
+
+    def test_wt_auto_falls_back_to_codex_slot(self):
+        slots = self.two_slots()
+        codex = slots[0].parent / "codex-work-1"
+        self.git(self.primary, "worktree", "add", "--detach", str(codex), "HEAD")
+        (slots[0] / "untracked.txt").write_text("dirty", encoding="utf-8")
+        (slots[1] / "untracked.txt").write_text("dirty", encoding="utf-8")
+        env = self.env(); env["STUB_WT"] = env["DISPATCH_STUB_WT"] = str(codex)
+        r = self.invoke(wt="auto", extra=("--repo", str(self.primary)), allow_extra=False, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.summary()["slot"].endswith("codex-work-1"))
+        self.assertIn("untracked", self.summary()["slot_skipped"]["claude-work-1"])
 
     def test_explicit_slot_in_use_is_refused_and_lock_is_released_after_run(self):
         with mock.patch.dict(os.environ, {"DISPATCH_TMP_ROOT": str(self.tmproot)}):

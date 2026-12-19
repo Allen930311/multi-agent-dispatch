@@ -130,12 +130,12 @@ Then, in Claude Code, simply say "dispatch this", or name the workers: *"Haiku w
 
 Workers never get Git or GitHub credentials. Free workers get an isolated copy of the files, never the repository. Secret-like content blocks the attempt. Only the runner commits, and only to its own branch. The result is always a **draft** PR. The runner never marks a PR ready and never merges.
 
-> **Not supported: Antigravity CLI (`agy`).** Its terms (section 6) treat third-party tools driving the service as a breach, and accounts have been banned for it. `dispatch.py` refuses it on purpose.
+> **Antigravity CLI (`agy`)** can be used as `--pool agy` (ask), `--author agy` or `--reviewer agy`. Google's FAQ and terms (section 6) permit running the unmodified `agy -p` as a tool or subagent; reusing its login credentials elsewhere, modifying its runtime or sharing the login is not allowed. See `references/agy.md`.
 
 ## Tests
 
 ```bash
-python -m unittest test_dispatch     # 136 tests, all with fake CLIs; no network or quota used
+python -m unittest test_dispatch     # 160 tests, all with fake CLIs; no network or quota used
 ```
 
 ## Status

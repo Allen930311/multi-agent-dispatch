@@ -3,3 +3,4 @@ __pycache__/
 *.bak
 pools.json
 .pytest_cache/
+runs.jsonl
