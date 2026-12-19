@@ -10,7 +10,7 @@ Usage:
   python pools.py done <task-id> <state> [note...]   PASS/FAIL/TIMEOUT/BLOCKED/... closes it;
                                                      WAITING_QUOTA/NEEDS_REVIEW keep it open
 Pools: opencode (30m cooldown), codex (5h). Claude is not tracked.
-State: pools.json next to this file. agy is refused (Antigravity terms ban risk).
+State: pools.json next to this file. agy has no cooldown ledger here; `probe agy` only checks that it answers. See references/agy.md.
 """
 import json, os, pathlib, re, sys, time
 
@@ -21,7 +21,7 @@ COOLDOWN = {'opencode': 30 * 60, 'codex': 5 * 3600}
 QUOTA_RE = re.compile(r'quota|429|rate.?limit|usage.?limit|exhaust|too many requests', re.I)
 DOWN_RE = re.compile(r'auth|login|unauthori[sz]ed|401|403|outage|unavailable|503|upgrade', re.I)
 SECRET_RE = re.compile(r'(token|key|secret|password|bearer)\S*\s*[:=]?\s*\S+', re.I)
-VALID_STATES = {'PASS','PASS_UNREVIEWED','NEEDS_SCOPE_DECISION','FAIL','BLOCKED','TIMEOUT','ENVIRONMENT_ERROR','CANCELLED','WAITING_QUOTA','NEEDS_REVIEW','VERIFYING','RUNNING'}
+VALID_STATES = {'PASS','PASS_UNREVIEWED','NEEDS_SCOPE_DECISION','BASELINE_FAILED','FAIL','BLOCKED','TIMEOUT','ENVIRONMENT_ERROR','CANCELLED','WAITING_QUOTA','NEEDS_REVIEW','VERIFYING','RUNNING'}
 OPEN_STATES = {'', 'RUNNING', 'PENDING', 'WAITING_QUOTA', 'NEEDS_REVIEW', 'VERIFYING'}
 FAR = 10 ** 12  # DOWN: no expiry
 
@@ -138,14 +138,24 @@ def live_probe(pool):
         rc, out = _run(command + ['run', '--model', 'opencode/deepseek-v4.1-flash-free',
                                   'Reply with exactly: OK'], 45, tmp)
         return (rc == 0 and 'OK' in out and 'limit' not in out.lower()), out[-200:]
+    if pool == 'agy':
+        from dispatch import agy_cmd
+        rc, out = _run(agy_cmd('plan', 'Reply with exactly: OK'), 120, tmp)
+        return (rc == 0 and '"status":"SUCCESS"' in out.replace(' ', '') and 'OK' in out), out[-200:]
     return False, 'unknown pool'
 
 
 def probe(names):
     s = load()
+    if 'agy' in names:  # not tracked in the ledger (like Claude): report only
+        names = [p for p in names if p != 'agy']
+        ok, text = live_probe('agy')
+        print('agy: %s' % ('OK' if ok else 'FAILED ' + SECRET_RE.sub('[redacted]', text.replace(chr(10), ' '))))
+        if not names:
+            return 0 if ok else 1
     unknown = [p for p in names if p not in COOLDOWN]
     if unknown:
-        print('unknown pool %s%s' % (','.join(unknown), ' (agy is disabled: Antigravity terms ban risk)' if 'agy' in unknown else ''))
+        print('unknown pool %s' % ','.join(unknown))
         return 2
     for p in names:
         ok, text = live_probe(p)
