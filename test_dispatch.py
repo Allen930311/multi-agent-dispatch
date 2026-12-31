@@ -78,11 +78,18 @@ if "read-only" in args:
  seq=json.loads(os.environ["REVIEW_SEQ"]) if os.environ.get("REVIEW_SEQ") else None; n=sum(1 for x in log.read_text(encoding="utf-8").splitlines() if json.loads(x).get("tool")=="codex" and "read-only" in json.loads(x).get("args",[]))-1; final=seq[min(n,len(seq)-1)] if seq else os.environ.get("REVIEW_FINAL",'{"findings":[]}')
  print(os.environ.get("REVIEW_STREAM",json.dumps({"type":"item.completed","item":{"text":final}}))); raise SystemExit(int(os.environ.get("REVIEW_RC","0")))
 print(json.dumps({"type":"thread.started","thread_id":"thread-1"}))
-if "resume" in args and os.environ.get("CODEX_RESUME_FAIL")=="1": raise SystemExit(5)
+if os.environ.get("CODEX_MODE")=="idle" and "resume" not in args: print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Not done yet, I will continue."}})); raise SystemExit(0)
+if os.environ.get("CODEX_MODE")=="idle-always": print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Blocked: git status is forbidden."}})); raise SystemExit(0)
+if os.environ.get("CODEX_MODE")=="half":
+ n=sum('"resume"' in x for x in log.read_text(encoding="utf-8").splitlines()); done=n>=int(os.environ.get("CODEX_HALF_ROUNDS","2")); pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("part %d\\n" % n)
+ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"All there.\\nDONE" if done else "UNFINISHED: tests are missing"}})); raise SystemExit(0)
+if os.environ.get("CODEX_FIX_MODE") and "Address these review findings" in prompt+("Address these review findings" if "resume" in args else ""):
+ quota=os.environ["CODEX_FIX_MODE"]=="quota"; print(json.dumps({"type":"error","message":"You've hit your usage limit. Try again at 7:59 AM."} if quota else {"type":"item.completed","item":{"type":"agent_message","text":"The finding is wrong.\\nDONE"}})); raise SystemExit(1 if quota else 0)
+if os.environ.get("CODEX_MODE")=="data": pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("extra change\\n"); pathlib.Path(os.environ["STUB_WT"],"helper.py").write_text("x = 1\\n"); pathlib.Path(os.environ["STUB_WT"],"rows.jsonl").write_text("{}\\n"); raise SystemExit(0)
 if os.environ.get("CODEX_MODE")=="hang": pathlib.Path(os.environ["STUB_HUNG_PID"]).write_text(str(os.getpid())); import time; time.sleep(20)
 if os.environ.get("CODEX_MODE")=="secret": pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("Authorization: Bearer opaque-token-value\\n"); raise SystemExit(0)
 if os.environ.get("CODEX_FIX_FAIL")=="1" and "Address these review findings" in prompt: raise SystemExit(4)
-if os.environ.get("CODEX_FIX_STRAY")=="1" and "Address these review findings" in prompt: pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("fixed\\n"); pathlib.Path(os.environ["STUB_WT"],"stray.txt").write_text("x\\n"); raise SystemExit(0)
+if os.environ.get("CODEX_FIX_STRAY") and "Address these review findings" in prompt: pathlib.Path(os.environ["STUB_WT"],"base.txt").write_text("fixed\\n"); pathlib.Path(os.environ["STUB_WT"],os.environ["CODEX_FIX_STRAY"]).write_text("x\\n"); raise SystemExit(0)
 if os.environ.get("CODEX_MODE")=="commit":
  p=os.environ["STUB_WT"]; pathlib.Path(p,"base.txt").write_text("worker change\\n"); subprocess.run(["git","-C",p,"add","base.txt"],check=True); subprocess.run(["git","-C",p,"-c","user.name=Stub","-c","user.email=stub@example.invalid","commit","-m","worker"],check=True); raise SystemExit(0)
 if os.environ.get("CODEX_MODE")=="fail": raise SystemExit(2)
@@ -207,15 +214,6 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertTrue(stage["isolation_breach"]); self.assertEqual(stage["reason"], "isolation breach")
         self.assertEqual([x.replace("\\", "/") for x in self.summary()["isolation_breach_paths"]], ["C:/outside/private.txt"])
         self.assertEqual((self.wt / "base.txt").read_text(), "changed\n")
-
-    def test_prescreen_isolation_breach_is_reported(self):
-        task = self.root / "prescreen-task"; task.mkdir(); args = type("Args", (), {"wt": self.wt})
-        def breached(cmd, cwd, path, *args, **kwargs):
-            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True); pathlib.Path(path).write_text("Read C:/outside/file.txt failed")
-            return 1, 0.1, "refused"
-        with mock.patch.object(dispatch, "execute", side_effect=breached):
-            result = dispatch.free_prescreen(args, task, self.out, "review", "diff")
-        self.assertTrue(result["isolation_breach"]); self.assertEqual(result["reason"], "isolation breach")
 
     def test_opencode_link_rejected(self):
         r = self.invoke(extra=self.OPENCODE_FIRST, env=self.env(OPENCODE_MODE="link"))
@@ -361,7 +359,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
 
     def test_fix_stage_partial_patch_is_full_change_from_base(self):
         finding = {"file": "base.txt", "line": 1, "severity": "High", "scenario": "repro"}
-        r = self.invoke("high", env=self.env(REVIEW_FINAL=json.dumps({"findings": [finding]}), CODEX_FIX_STRAY="1"))
+        r = self.invoke("high", env=self.env(REVIEW_FINAL=json.dumps({"findings": [finding]}), CODEX_FIX_STRAY="stray.txt"))
         self.assertNotEqual(r.returncode, 0)
         patches = [x["partial_patch"] for x in self.summary()["stages"] if x.get("stage") == "fix" and x.get("partial_patch")]
         self.assertTrue(patches)
@@ -450,13 +448,116 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertIn("pass --base <that commit>", self.summary("stale")["error"])
         self.assertEqual(self.status(), "")
 
+    # v4.12.0 (2026-12-30): needed files the brief left out no longer end the run; the reviewer judges them.
+    def test_unlisted_code_file_is_admitted_and_shown_to_the_reviewer(self):
+        r = self.invoke(extra=["--author", "codex"], env=self.env(CODEX_MODE="extra"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary()
+        self.assertEqual((s["state"], s["scope_admitted"], s["scope_expanded"]), ("PASS", ["tests/test_x.py"], ["tests/test_x.py"]))
+        self.assertIn("tests/test_x.py", self.git(self.wt, "ls-files"))
+        calls = [x for x in self.launched() if x["tool"] == "codex" and "exec" in x["args"]]
+        self.assertIn("Files this task expects you to change: base.txt.", calls[0]["prompt"])
+        self.assertIn("also changed files the task did not list: tests/test_x.py", next(x for x in calls if "read-only" in x["args"])["prompt"])
+
+    def test_unlisted_file_from_a_fix_is_admitted_too(self):
+        env = self.review_env([self.finding("first")], [], CODEX_FIX_STRAY="stray.py")
+        r = self.invoke("high", env=env)
+        s = self.summary()
+        self.assertEqual((s["state"], s["scope_admitted"]), ("PASS", ["stray.py"]), s.get("error"))
+
+    def test_unlisted_data_file_still_stops_the_run(self):
+        r = self.invoke(extra=["--author", "codex"], env=self.env(CODEX_MODE="data"))
+        self.assertNotEqual(r.returncode, 0)
+        s = self.summary()
+        self.assertEqual(s["state"], "NEEDS_SCOPE_DECISION")
+        self.assertEqual(s["out_of_scope"][0]["files"], ["helper.py", "rows.jsonl"])
+        self.assertEqual(self.status(), "")
+
+    def test_admissible_files(self):
+        policy = {"free_pool_deny": ["src/data"]}
+        for name, ok in (("src/a.py", True), ("docs/a.md", True), ("tests/test_a.py", True), ("src/data/a.py", False), ("a.jsonl", False), ("a.yaml", False), ("a.json", False),
+                         ("AGENTS.md", False), ("tests/conftest.py", False), (".github/a.py", False), (".gitignore", False), (".env", False), ("noext", False)):
+            self.assertEqual(dispatch.admissible(name, policy), ok, name)
+
+    def test_codex_that_stops_without_an_edit_is_resumed(self):
+        r = self.invoke(extra=["--author", "codex"], env=self.env(CODEX_MODE="idle"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.summary()["nudges"], {"author_codex": 1})
+        resumes = [x for x in self.launched() if x["tool"] == "codex" and "resume" in x["args"]]
+        self.assertEqual(len(resumes), 1)
+        self.assertIn("thread-1", resumes[0]["args"])
+
+    def test_codex_that_says_unfinished_is_continued_until_done(self):
+        r = self.invoke("high", extra=["--author", "codex"], env=self.env(CODEX_MODE="half"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary()
+        self.assertEqual((s["state"], s["nudges"]), ("PASS", {"author_codex": 2}))
+        self.assertFalse(any("work is left" in x for x in s["not_verified"]))
+        call = next(x for x in self.launched() if x["tool"] == "codex" and "resume" in x["args"])
+        self.assertTrue(any("writable_roots" in x for x in call["args"]))
+
+    def test_author_still_unfinished_is_told_to_the_reviewer_and_recorded(self):
+        r = self.invoke("high", extra=["--author", "codex"], env=self.env(CODEX_MODE="half", CODEX_HALF_ROUNDS="99"))
+        s = self.summary()
+        self.assertEqual(s["nudges"], {"author_codex": dispatch.MAX_NUDGES}, s.get("error"))
+        self.assertIn("UNFINISHED: tests are missing", self.review_prompts()[0])
+        self.assertTrue(any("UNFINISHED: tests are missing" in x for x in s["not_verified"]))
+
+    def test_usage_limit_in_a_fix_stage_is_an_environment_error(self):
+        r = self.invoke("high", env=self.review_env([self.finding("first")], CODEX_FIX_MODE="quota"))
+        s = self.summary()
+        self.assertEqual(s["state"], "ENVIRONMENT_ERROR", s.get("error"))
+        self.assertIn("usage limit", s["error"]); self.assertTrue(pathlib.Path(s["recover_patch"]).exists())
+
+    def test_last_message_reports_the_error_that_ended_the_session(self):
+        out = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "I will continue"}}) + "\n" + json.dumps({"type": "turn.failed", "error": {"message": "stream closed"}})
+        self.assertEqual(dispatch.last_message(out), "stream closed")
+
+    def test_codex_author_gets_a_private_temp_folder(self):
+        import job
+        env = job.sandbox_env({"PYTHONPATH": "old"}, self.root / "box")
+        code = "import tempfile, os; d = tempfile.mkdtemp(); print(d); os.rmdir(d)"
+        out = subprocess.run([sys.executable, "-c", code], env={**os.environ, **env}, capture_output=True, text=True)
+        self.assertEqual(pathlib.Path(out.stdout.strip()).parent.resolve(), (self.root / "box" / "tmp").resolve(), out.stderr)
+        self.assertTrue(env["PYTHONPATH"].endswith(os.pathsep + "old"))
+
+    def test_base_commit_targets_the_default_branch_and_moved_base_is_merged(self):
+        # A seed patch made on an older commit, passed with that commit as --base (10 PR failures) or without it (5 "does not apply").
+        lines = "".join("line %d\n" % i for i in range(12))
+        def push(text, message):
+            (self.primary / "base.txt").write_text(text, encoding="utf-8"); self.git(self.primary, "commit", "-qam", message); self.git(self.primary, "push", "-q", "origin", "trunk")
+            return self.git(self.primary, "rev-parse", "HEAD")
+        old = push(lines, "long")
+        (self.primary / "base.txt").write_text(lines.replace("line 5\n", "mine\n"), encoding="utf-8")
+        patch = self.root / "seed.patch"; patch.write_bytes(subprocess.run(["git", "-C", str(self.primary), "diff", "--binary"], capture_output=True, check=True).stdout)
+        self.git(self.primary, "checkout", "-q", "base.txt")
+        push(lines.replace("line 7\n", "theirs\n"), "near")  # inside the patch's context: a plain git apply refuses it
+        self.git(self.wt, "fetch", "-q", "origin"); self.git(self.wt, "switch", "-q", "--detach", "origin/trunk")
+        for task, base in (("one", "origin/trunk"), ("two", old)):
+            r = self.invoke("high", task=task, extra=["--seed-patch", str(patch), "--base", base])
+            s = self.summary(task)
+            self.assertEqual(s["state"], "PASS", s.get("error"))
+            text = (self.wt / "base.txt").read_text(encoding="utf-8")
+            self.assertIn("mine", text); self.assertIn("theirs", text)
+            self.git(self.wt, "switch", "-q", "--detach", "origin/trunk")
+            self.log.write_text("", encoding="utf-8") if task == "one" else None
+        create = next(x["args"] for x in self.launched() if x["tool"] == "gh" and x["args"][:2] == ["pr", "create"])
+        self.assertEqual(create[create.index("--base") + 1], "trunk")
+
+    def test_codex_that_never_edits_ends_with_its_own_words(self):
+        r = self.invoke(extra=["--author", "codex"], env=self.env(CODEX_MODE="idle-always"))
+        self.assertNotEqual(r.returncode, 0)
+        s = self.summary()
+        self.assertEqual(s["nudges"], {"author_codex": 2})
+        self.assertIn("Blocked: git status is forbidden.", s["error"])
+
     def test_stray_out_of_scope_file_does_not_block_next_author(self):
-        r = self.invoke(extra=["--author", "codex", "--author", "claude-haiku"], env=self.env(CODEX_MODE="extra"))
+        r = self.invoke(extra=["--author", "codex", "--author", "claude-haiku"], env=self.env(CODEX_MODE="data"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         s = self.summary()
         self.assertEqual(s["author"], "claude-haiku")
         self.assertEqual([x["result"] for x in s["stages"] if x.get("pool") == "codex" and x.get("stage") == "author"], ["OUT_OF_SCOPE"])
-        self.assertNotIn("tests/test_x.py", self.git(self.wt, "ls-files"))
+        self.assertNotIn("rows.jsonl", self.git(self.wt, "ls-files"))
 
     def test_accept_environment_error_retries_once_then_passes(self):
         marker = (self.root / "lock-once").as_posix()
@@ -648,9 +749,20 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertIn("model_reasoning_effort=medium", medium)
         self.assertIn("model_reasoning_effort=max", maximum)
 
+    def test_codex_effort_levels(self):
+        # v4.11.0 (2026-12-19): author/ask medium, review high, --hard xhigh, env overrides all
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DISPATCH_CODEX_EFFORT", None)
+            self.assertEqual([dispatch.codex_effort("author"), dispatch.codex_effort("ask"), dispatch.codex_effort("review")], ["medium", "medium", "high"])
+            self.assertEqual([dispatch.codex_effort(r, True) for r in ("author", "ask", "review")], ["xhigh"] * 3)
+        with mock.patch.dict(os.environ, {"DISPATCH_CODEX_EFFORT": "max"}):
+            self.assertEqual([dispatch.codex_effort("review"), dispatch.codex_effort("author", True)], ["max", "max"])
+        with mock.patch.dict(os.environ, {"DISPATCH_CODEX_EFFORT": "bogus"}):
+            self.assertEqual(dispatch.codex_effort("review"), "high")
+
     def test_codex_stage_timeout_mapping_and_fix_prompt(self):
         self.assertEqual([dispatch.codex_stage_timeout(x) for x in ("medium", "high", "xhigh", "max", "other")], [2700, 2700, 3600, 3600, 2700])
-        for prompt in (dispatch.fix_prompt("task", [{"file": "a.py"}]), dispatch.resume_fix_prompt([{"file": "a.py"}])):
+        for prompt in (dispatch.fix_prompt("task", [{"file": "a.py"}]),):
             self.assertIn("Fix the rule, not only the quoted input", prompt)
             self.assertIn("table-driven test", prompt)
             self.assertIn("Run only tests that cover the files you change, not the full suite", prompt)
@@ -716,22 +828,13 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         process_list = subprocess.run(["tasklist", "/FI", "PID eq " + str(pid)], capture_output=True).stdout.decode("utf-8", "replace")
         self.assertNotIn(str(pid), process_list)
 
-    def test_free_prescreen_uses_empty_opencode_folder_never_agy(self):
-        r = self.invoke(extra=["--prescreen", *self.OPENCODE_FIRST])
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        items = self.launched()
-        reader = next(x for x in items if x["tool"] == "opencode" and "free-reader" in x["args"])
-        self.assertEqual(sorted(reader["files"]), ["TASK.md", "opencode.json"])
-        self.assertIn("--dir", reader["args"]); self.assertEqual(reader["pwd"], reader["launch"])
-        self.assertNotIn("agy", [x["tool"] for x in items])
-
     def test_repos_json_normalized_lookup(self):
         text = (ROOT / "repos.json").read_text(encoding="utf-8")
         self.assertIn("github.com/example-owner/private-repo", text)
         with mock.patch.object(dispatch, "remote_url", return_value="git@github.com:example-owner/private-repo.git"):
             policy, key = dispatch.repo_policy(self.wt)
         self.assertEqual(key, "github.com/example-owner/private-repo")
-        self.assertEqual(policy["free_pool_deny"], ["src/miningkit/data", "_reports"])
+        self.assertEqual(policy["free_pool_deny"], ["src/private_data", "_reports"])
 
     def test_scope_rejects_out_of_scope(self):
         (self.wt / "other.txt").write_text("bad")
@@ -761,7 +864,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         tg = "7312345678" + ":" + "AAHk3Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0"; aws = "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYzEXAMPLEKEY12"
         pw = "Tr0ub4dor&3xK9!"; rnd = "Qm9" + "vK2xP7rT4wZ8nB5yH3jL6cF1"
         passes = ["token = session_token", "password = new_password", "client = Client(token=refreshed_token, timeout=30)",
-                  "token: AuthenticationToken", 'token = os.environ["WQ_TOKEN"]', "password = getpass.getpass()", "api_key = self._api_key",
+                  "token: AuthenticationToken", 'token = os.environ["MY_TOKEN"]', "password = getpass.getpass()", "api_key = self._api_key",
                   'token = "abc123def456"  # fixture', "Set `token=<your token>` in the env file.", "token: YOUR_TELEGRAM_BOT_TOKEN",
                   "token: ${{ secrets.GITHUB_TOKEN }}", "if token == expected_token:", "max_tokens=4096", "secret = payload_secret_field",
                   'parser.add_argument("--token", default=default_token_path)', "columns = ['user', 'token', 'secret']", "token = 120000",
@@ -829,13 +932,6 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         r = self.invoke(task="case2", extra=["--model", "codex=gpt-6-luna", "--model", "codex=gpt-6.1-sol"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("two different --model", r.stdout + r.stderr)
-
-    def test_free_prescreen_is_opt_in(self):
-        r = self.invoke()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse([x for x in self.summary()["stages"] if x.get("stage") == "prescreen"])
-        r = self.invoke(task="case2", extra=["--prescreen", *self.OPENCODE_FIRST])
-        self.assertTrue([x for x in self.summary("case2")["stages"] if x.get("stage") == "prescreen"])
 
     def test_codex_model_lookup_failure_is_environment_error(self):
         env = self.env(OPENCODE_MODE="fail", CODEX_MODELS_BAD="invalid JSON"); env["DISPATCH_CODEX_MODEL"] = ""
@@ -1108,7 +1204,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         # The same single finding comes back every round: the count never grows, so all three rounds run (v4.8.0).
         self.assertEqual(sum(s.get("stage") == "review" for s in stages), 3)
         self.assertEqual([s["pool"] for s in stages if s.get("stage") == "fix"], ["claude-haiku", "claude-haiku"])
-        self.assertIn("review findings remain after three rounds", self.summary()["error"])
+        self.assertIn("high review findings remain after round 3", self.summary()["error"])
         reviews = [c for c in self.launched() if c["tool"] == "claude" and "--json-schema" in c["args"]]
         self.assertTrue(all(pathlib.Path(c["cwd"]).resolve() != self.wt.resolve() for c in reviews))
 
@@ -1141,16 +1237,16 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertEqual([s["mode"] for s in self.summary()["stages"] if s.get("stage") == "review"], ["full", "verify"])
 
     def test_review_stops_when_findings_grow(self):
-        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("first", origin="unfixed"), self.finding("second", origin="new")]))
+        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("first", origin="unfixed"), self.finding("second", severity="high", origin="new")]))
         summary = self.summary()
         self.assertEqual(summary["state"], "BLOCKED")
-        self.assertTrue(summary["error"].startswith("review findings are not converging"))
+        self.assertIn("high review findings remain after round 2", summary["error"])
         self.assertEqual(sum(s.get("stage") == "review" for s in summary["stages"]), 2)
         self.assertEqual(sum(s.get("stage") == "fix" for s in summary["stages"]), 1)
 
     def test_review_equal_count_continues_to_round_three(self):
         # v4.7 stopped here after two rounds; three replayed runs of this shape later passed (audit 2026-11-13).
-        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("second", origin="new")], []))
+        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("second", origin="fix")], []))
         summary = self.summary()
         self.assertEqual(summary["state"], "PASS", summary.get("error"))
         self.assertEqual(sum(s.get("stage") == "review" for s in summary["stages"]), 3)
@@ -1163,8 +1259,28 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
 
     def test_review_shrinking_findings_reach_three_rounds(self):
         r = self.invoke("high", env=self.review_env([self.finding("a"), self.finding("b"), self.finding("c")], [self.finding("a", origin="unfixed"), self.finding("b", origin="unfixed")], [self.finding("a", origin="unfixed")]))
-        self.assertEqual(self.summary()["state"], "BLOCKED")
-        self.assertIn("review findings remain after three rounds", self.summary()["error"])
+        # v4.13.0: a medium left after the last round keeps the finished work; it is listed, not discarded.
+        s = self.summary()
+        self.assertEqual((r.returncode, s["state"]), (0, "PASS_WITH_FINDINGS"), s.get("error"))
+        self.assertEqual([f["scenario"] for f in s["open_findings"]], ["a"])
+        comment = next(x["args"] for x in self.launched() if x["tool"] == "gh" and x["args"][:2] == ["pr", "comment"])
+        self.assertIn("(medium) a", comment[-1])
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["open_findings"], 1)
+
+    def test_new_medium_in_a_verify_round_is_kept_open_without_another_round(self):
+        r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("second", origin="new")]))
+        s = self.summary()
+        self.assertEqual(s["state"], "PASS_WITH_FINDINGS", s.get("error"))
+        self.assertEqual(sum(x.get("stage") == "fix" for x in s["stages"]), 1)
+        self.assertEqual([f["scenario"] for f in s["open_findings"]], ["second"])
+
+    def test_author_that_disputes_a_finding_leaves_it_open(self):
+        for severity, state in (("medium", "PASS_WITH_FINDINGS"), ("high", "BLOCKED")):
+            r = self.invoke("high", task=severity, env=self.review_env([self.finding("first", severity=severity)], CODEX_FIX_MODE="noop"))
+            s = self.summary(severity)
+            self.assertEqual(s["state"], state, s.get("error"))
+            self.assertIn("The finding is wrong.", json.dumps(s["stages"]))
+            self.git(self.wt, "switch", "-q", "--detach", "origin/trunk")
 
     def test_unknown_severity_is_rejected(self):
         bad = {"findings": [{"file": "base.txt", "line": 1, "severity": "critical", "scenario": "x"}]}
@@ -1174,26 +1290,6 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
     def test_low_only_findings_in_verify_round_pass(self):
         r = self.invoke("high", env=self.review_env([self.finding("first")], [self.finding("minor", severity="low", origin="new")]))
         self.assertEqual(self.summary()["state"], "PASS", self.summary().get("error"))
-
-    def test_codex_fix_resumes_author_session_when_enabled(self):
-        r = self.invoke("high", env=self.review_env([self.finding("first")], [], DISPATCH_CODEX_RESUME="1"))
-        self.assertEqual(self.summary()["state"], "PASS", self.summary().get("error"))
-        resumes = [c for c in self.launched() if c["tool"] == "codex" and "resume" in c["args"]]
-        self.assertTrue(resumes)
-        self.assertIn("thread-1", resumes[0]["args"])
-        self.assertNotIn("Edit base.txt as requested.", resumes[0]["prompt"])
-        fixes = [s for s in self.summary()["stages"] if s.get("stage") == "fix"]
-        self.assertTrue(fixes[0]["resumed"])
-
-    def test_codex_fix_resume_failure_falls_back_to_fresh_call(self):
-        r = self.invoke("high", env=self.review_env([self.finding("first")], [], DISPATCH_CODEX_RESUME="1", CODEX_RESUME_FAIL="1"))
-        self.assertEqual(self.summary()["state"], "PASS", self.summary().get("error"))
-        self.assertEqual([s["result"] for s in self.summary()["stages"] if s.get("stage") == "fix"], ["RESUME_FAILED", "OK"])
-
-    def test_resume_is_off_by_default(self):
-        r = self.invoke("high", env=self.review_env([self.finding("first")], []))
-        self.assertEqual(self.summary()["state"], "PASS", self.summary().get("error"))
-        self.assertFalse([c for c in self.launched() if c["tool"] == "codex" and "resume" in c["args"]])
 
     def test_final_max_refused_with_non_codex_reviewer(self):
         r = self.invoke(extra=["--author", "opencode", "--reviewer", "claude-sonnet", "--final-max"])
@@ -1357,6 +1453,7 @@ print(json.dumps({"visibility":os.environ.get("GH_VISIBILITY","PRIVATE")} ) if a
         self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at 6:17 AM.", now))[3:5], (6, 17))
         self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at 3:05 AM", now))[2:5], (9, 3, 5))  # already past today: tomorrow
         self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at 12:30 PM", now))[3], 12)
+        self.assertEqual(time.localtime(dispatch.quota_reset_epoch("try again at Dec 31st, 2026 2:57 AM.", now))[:5], (2026, 12, 31, 2, 57))  # wording seen 2026-12-30
         self.assertIsNone(dispatch.quota_reset_epoch("no time here", now))
         with mock.patch.object(dispatch, "run") as r:
             self.assertFalse(dispatch.note_codex_quota("all fine")); r.assert_not_called()

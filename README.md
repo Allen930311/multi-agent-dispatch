@@ -9,7 +9,7 @@ Claude turns that into one command. A Python runner then hands the task to the w
 
 ---
 
-## The three doors
+## The four doors
 
 Before dispatching anything, the skill makes Claude pick the cheapest door that fits. **Dispatching has a cost:** you write the brief, wait, and check the result. A cheap worker whose work has to be redone is not cheap.
 
@@ -17,6 +17,7 @@ Before dispatching anything, the skill makes Claude pick the cheapest door that 
 |---|---|---|
 | 🚪 **Do it yourself** | Writing the brief takes longer than doing the job | No dispatch. Claude just does it. |
 | 💬 **`ask`** | You only need an answer or some text | One worker reads a *copy* of the files and writes `result.md`. No branch, no commit, no PR. |
+| 🗂️ **`job.py`** | Routine Codex work that must see the real repository | One Codex job in the folder, read-only unless you allow edits. No branch, no review, no PR. |
 | 🔧 **`run`** | The repository must change | Author → tests → review → draft PR, inside a locked worktree slot. |
 
 ---
@@ -62,7 +63,7 @@ What happened in between:
 
 1. **Slot.** `--wt auto` locked the first free `claude-work-1|2` worktree, so two runs never share a folder.
 2. **Branch.** It created `dispatch/fix-rounding` from the remote's default branch.
-3. **Author.** Codex edited the code. A change to any file outside `--allowed` / `--may-touch` is caught.
+3. **Author.** Codex edited the code. It may add a source, test or doc file the task really needs, and the reviewer is told to judge it. An unlisted data, config or rule file stops the run. If Codex ends its turn half-done, the runner continues the same session.
 4. **Tests.** Your `--accept` command ran. On a failure, the output tail goes back to the author, up to two times.
 5. **Review.** Sonnet reviewed the exact committed diff, from the diff only, with no tools.
 6. **PR.** Only the runner holds Git credentials. It pushed that one branch and opened a **draft** PR.
@@ -72,11 +73,12 @@ What happened in between:
 | State | Meaning | What to do |
 |---|---|---|
 | `PASS_UNREVIEWED` | You asked for `--reviewer none` | Treat it as unreviewed |
-| `BLOCKED` | The reviewer found real problems, or findings stopped converging | Sharpen the prompt or pick a stronger author |
-| `NEEDS_SCOPE_DECISION` | The author touched files outside scope. The patch is kept | Rerun with `--may-touch` + `--seed-patch`, or drop those files |
+| `PASS_WITH_FINDINGS` | Tests pass and no high finding is left, but medium ones are still open (listed on the PR) | Fix or refute each one before you merge |
+| `BLOCKED` | A high finding is still open after the fix rounds | Sharpen the prompt or pick a stronger author |
+| `NEEDS_SCOPE_DECISION` | The author changed a data, config or rule file you did not list. The patch is kept | Rerun with `--may-touch` + `--seed-patch`, or drop those files |
 | `ENVIRONMENT_ERROR` | A tool is missing, quota ran out, or no slot is free | Fix the machine, then `--seed-patch <recover_patch>` |
 
-Kept work is never lost. Every partial run leaves a full patch from the base, and you can resume from it.
+Kept work is never lost. Every partial run leaves a full patch, and `--seed-patch` resumes from it even when the base branch has moved.
 
 ---
 
@@ -135,7 +137,7 @@ Workers never get Git or GitHub credentials. Free workers get an isolated copy o
 ## Tests
 
 ```bash
-python -m unittest test_dispatch     # 163 tests, all with fake CLIs; no network or quota used
+python -m pytest -q     # all with fake CLIs; no network or quota used
 ```
 
 ## Status

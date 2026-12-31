@@ -7,4 +7,4 @@ Entry point for AI agents working in this repository.
 - **If documents disagree:** `dispatch.py` behavior and `test_dispatch.py` win over `SKILL.md`, which wins over `README.md` and `references/`.
 - **Remote vs local:** the `main` branch on GitHub is the shared state. Local worktrees and unpushed commits are not.
 - **Planning-only agents:** may read and propose; do not edit, push or open PRs.
-- **Making a change:** branch from `origin/main`, run `python -m unittest test_dispatch`, open a PR. Never add support for driving Antigravity CLI (`agy`): its terms forbid it.
+- **Making a change:** branch from `origin/main`, run `python -m pytest -q`, open a PR. Antigravity CLI (`agy`) may only be run unmodified; never reuse its login (see `references/agy.md`).

@@ -11,8 +11,8 @@ def report(rows):
     for mode in ("ask", "run"):
         rs = [r for r in rows if r["mode"] == mode and not r.get("preflight_only")] if mode == "run" else [r for r in rows if r["mode"] == mode]
         n = len(rs)
-        out[mode] = {"n": n, "pass": sum(r["state"] in ("PASS", "PASS_UNREVIEWED") for r in rs), "states": dict(collections.Counter(r["state"] for r in rs)),
-                     "hours": round(sum(r["seconds"] for r in rs) / 3600, 1), "hours_not_pass": round(sum(r["seconds"] for r in rs if r["state"] not in ("PASS", "PASS_UNREVIEWED")) / 3600, 1)}
+        out[mode] = {"n": n, "pass": sum(r["state"] in ("PASS", "PASS_UNREVIEWED", "PASS_WITH_FINDINGS") for r in rs), "states": dict(collections.Counter(r["state"] for r in rs)),
+                     "hours": round(sum(r["seconds"] for r in rs) / 3600, 1), "hours_not_pass": round(sum(r["seconds"] for r in rs if r["state"] not in ("PASS", "PASS_UNREVIEWED", "PASS_WITH_FINDINGS")) / 3600, 1)}
     runs = [r for r in rows if r["mode"] == "run"]
     linked = [r for r in runs if r.get("seeded_from")]
     out["retries_linked"] = len(linked)

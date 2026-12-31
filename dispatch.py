@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 import time
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from job import END_RULE, MAX_NUDGES, NUDGE_IDLE, NUDGE_UNFINISHED, STALLED_NUDGES, resume_config, sandbox_env, says_unfinished, tree_state
 ROOT = pathlib.Path(__file__).resolve().parent
 WORKERS = ("opencode", "codex")
 FREE_POOLS = ("opencode",)
@@ -93,7 +95,7 @@ class SecretScanner:
 SECRET = SecretScanner()
 SENSITIVE = re.compile(r"(^|/)(\.env[^/]*|[^/]+\.(pem|key|p12|pfx)$|id_rsa[^/]*|\.npmrc|\.pypirc|credentials[^/]*|secrets\.[^/]*|memory)(/|$)", re.I)
 DEADLINE = None
-PASS_STATES = ("PASS", "PASS_UNREVIEWED")
+PASS_STATES = ("PASS", "PASS_UNREVIEWED", "PASS_WITH_FINDINGS")
 class DispatchError(Exception):
     pass
 class ModelLookupError(DispatchError):
@@ -104,7 +106,7 @@ class ScopeDecisionError(DispatchError):
     """An author touched files outside --allowed/--may-touch; its patch is kept for the coordinator."""
 class BaselineFailedError(DispatchError):
     """The acceptance command does not pass on the unchanged base, so it cannot judge an author's change. No author runs."""
-VERSION = "4.10.1"
+VERSION = "4.13.0"
 # Windows file locks, denied temp folders and full disks fail the acceptance command without saying anything about the change.
 ENV_FAILURE = re.compile(r"(?i)WinError (5|32|145)\b|PermissionError|being used by another process|Access is denied|basetemp|No space left on device|\[Errno 28\]")
 # The acceptance command itself is wrong: it ran no tests, got bad arguments, or points at a temp path that does not exist.
@@ -363,6 +365,35 @@ def split_scope(wt, base, allowed):
     inside = [n for n in names if n not in outside]
     scope(wt, base, [pathlib.PurePosixPath(n) for n in names])  # regular-file and link checks on every changed path
     return inside, outside
+# Source: scope-stop audit 2026-12-30. Of 41 scope stops with a kept diff, the edits
+# to the "forbidden" file reached main later in 31: the file really was needed and the brief had left it out. So an unlisted source, test or doc file
+# no longer ends the run; the reviewer is told about it and judges it. Replaces the full stop of v4.1.0 and repos.json may_touch_default of v4.9.0.
+ADMIT_SUFFIXES = {".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".css", ".html", ".md", ".rst", ".ps1", ".sh", ".go", ".rs", ".java", ".c", ".h", ".cpp"}
+def admissible(name, policy):
+    """Data, configuration, project rule files (RE_SHARED_RULES) and per-repo denied paths still stop the run."""
+    return (pathlib.PurePosixPath(name).suffix.lower() in ADMIT_SUFFIXES and not RE_SHARED_RULES.search(name)
+            and not any(path_overlap(name, x) for x in policy.get("free_pool_deny", [])))
+def admit_scope(args, base, allowed, policy, pool, summary):
+    """split_scope, then add unlisted files the reviewer can judge to `allowed`. All or nothing: one file that must stop keeps the whole list outside."""
+    inside, outside = split_scope(args.wt, base, allowed)
+    if outside and args.reviewer != "none" and pool not in EXTERNAL_POOLS and all(admissible(n, policy) for n in outside):
+        allowed.extend(pathlib.PurePosixPath(n) for n in outside)
+        args.allowed.extend(outside)
+        summary["scope_admitted"] = sorted(set(summary.get("scope_admitted", [])) | set(outside))
+        return sorted(inside + outside), []
+    return inside, outside
+def scope_rules(args):
+    """What the author is told about files. Before v4.12.0 it was told nothing, and the run ended when it guessed wrong."""
+    text = "\n\nFiles this task expects you to change: " + ", ".join(args.allowed) + "."
+    if args.reviewer == "none":
+        return text + " Change no other file: the run stops if you do. If another file is really needed, say which and why in your final message."
+    return text + (" If the task cannot be finished correctly without another source, test or doc file, change it too, as little as possible, and name it with the reason in your final message; "
+                   "the reviewer checks every such file. A file the task tells you not to touch stays untouched. Do not change data, generated output, configuration or project rule files that are not listed: "
+                   "the run stops if you do. Leave STATUS.md to the dispatcher unless it is listed, whatever the repository rules say.")
+def review_task(prompt, summary, unfinished=""):
+    extra = summary.get("scope_admitted")
+    return "Review task: " + prompt + ("\n\nThe author said this is still missing: " + unfinished + " Check it; a missing requirement of the task is a high finding." if unfinished else "") + ("\n\nThe author also changed files the task did not list: " + ", ".join(extra) + ". Check each one: a change there that the task does not need, or that the task forbids, "
+                                       "is a medium finding (scenario: which change, and why the task does not need it); a needed change is no finding." if extra else "")
 def keep_patch(wt, base, path):
     """Save every change in the slot, untracked files included, before the slot is reset."""
     untracked = list(filter(None, git(wt, "ls-files", "--others", "--exclude-standard", "-z").split("\0")))
@@ -618,8 +649,8 @@ def normalize_findings(findings):
         if finding["severity"] not in SEVERITIES:
             raise DispatchError("review final message is not valid findings JSON")
     return findings
-def claude_review(wt, base, sha, prompt, taskdir, outdir, stage, pool, prior=None, fix_base=None):
-    content, schema = review_request(wt, base, sha, prompt, prior, fix_base)
+def claude_review(wt, base, sha, prompt, taskdir, outdir, stage, pool, prior=None, fix_base=None, upstream=None):
+    content, schema = review_request(wt, base, sha, prompt, prior, fix_base, upstream)
     if pool == "agy":
         return agy_review(content, taskdir, outdir, stage)
     folder = taskdir / "claude-review"
@@ -636,7 +667,7 @@ def claude_review(wt, base, sha, prompt, taskdir, outdir, stage, pool, prior=Non
 def agy_env(taskdir):
     return safe_worker_env(taskdir / "gh-config-empty")
 def agy_settings(read_dirs=(), write_dirs=(), deny=()):
-    """--settings JSON for one headless agy run: deny-by-default, then only these folders (probe-proven 2026-11-02, see references/agy-probes.md)."""
+    """--settings JSON for one headless agy run: deny-by-default, then only these folders (probe-proven 2026-11-02)."""
     rules = ["read_file(%s/)" % pathlib.Path(d).resolve().as_posix() for d in read_dirs] + ["write_file(%s/)" % pathlib.Path(d).resolve().as_posix() for d in write_dirs]
     return json.dumps({"permissions": {"allow": rules, "deny": list(deny)}})
 def agy_cmd(mode, prompt, *extra):
@@ -705,10 +736,11 @@ def agy_author(wt, prompt, taskdir, outdir, stage):
     if not code:
         agy_event(out)  # empty response or a denied action means the run did not work, whatever the exit code says
     return code, seconds, out, agy_model()
-def author(pool, args, prompt, taskdir, outdir, stage, policy, resume=None):
+def author(pool, args, prompt, taskdir, outdir, stage, policy):
     wt = args.wt
     if pool not in AUTHORS:
         raise DispatchError("unknown author pool: " + str(pool))
+    args.unfinished = ""
     if pool == "agy":
         return agy_author(wt, prompt, taskdir, outdir, stage)
     if pool == "opencode":
@@ -717,23 +749,67 @@ def author(pool, args, prompt, taskdir, outdir, stage, policy, resume=None):
         code, seconds, out = execute(claude_cmd(pool, "--permission-mode", "acceptEdits", "--tools", CLAUDE_WRITE_TOOLS), wt, outdir / (stage + ".log"), 900, prompt, env=claude_env(taskdir))
         return code, seconds, out, claude_model(pool)
     model = codex_model()
-    if resume:  # resume takes no -s or --add-dir; the session keeps its own sandbox settings
-        cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "-C", str(wt), "resume", "--json", "-m", model, "-c", "model_reasoning_effort=" + codex_effort(), "-c", 'sandbox_mode="workspace-write"', "--skip-git-repo-check", resume, "-")
-    else:
-        cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "-s", "workspace-write", "-m", model, "-c", "model_reasoning_effort=" + codex_effort(), "-C", str(wt), "--skip-git-repo-check", "--add-dir", str(taskdir), "-")
-    code, seconds, out = execute(cmd, wt, outdir / (stage + ".log"), codex_stage_timeout(codex_effort()), prompt, idle=codex_idle_timeout())
-    note_codex_quota(out)
+    effort = codex_effort("author", getattr(args, "hard", False))
+    head = git(wt, "rev-parse", "HEAD")
+    cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "-s", "workspace-write", "-m", model, "-c", "model_reasoning_effort=" + effort, "-C", str(wt), "--skip-git-repo-check", "--add-dir", str(taskdir), "-")
+    env = sandbox_env(safe_worker_env(), taskdir)
+    code, seconds, out = execute(cmd, wt, outdir / (stage + ".log"), codex_stage_timeout(effort), prompt + END_RULE, env=env, idle=codex_idle_timeout())
+    # Codex often ends its turn early, on author and fix stages alike: continue the same session while it says work is left (see job.py). Source: 2026-12-30.
+    now, stalled, turn = tree_state(wt), 0, out  # turn = the latest turn only: an old "not done" must not count again
+    for n in range(1, MAX_NUDGES + 1):
+        thread, idle = codex_thread_id(out), not changed(wt, "HEAD")
+        if code or not thread or stalled >= STALLED_NUDGES or git(wt, "rev-parse", "HEAD") != head or not idle and not says_unfinished(last_message(turn)):
+            break
+        args.nudges = {**getattr(args, "nudges", {}), stage: n}
+        cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "-C", str(wt), "resume", "--json", "-m", model, "-c", "model_reasoning_effort=" + effort, *resume_config(taskdir), "--skip-git-repo-check", thread, "-")
+        code, more, turn = execute(cmd, wt, outdir / ("%s_nudge%d.log" % (stage, n)), codex_stage_timeout(effort), NUDGE_IDLE if idle else NUDGE_UNFINISHED, env=env, idle=codex_idle_timeout())
+        seconds, out = seconds + more, out + "\n" + turn
+        was, now = now, tree_state(wt)
+        stalled = stalled + 1 if now == was else 0
+    said = last_message(turn)
+    if code:
+        note_codex_quota(said)
+    args.unfinished = said if not code and says_unfinished(said) else ""  # still not done after the nudges: the reviewer is told
     return code, seconds, out, model
+def last_message(out):
+    """The worker's last words or the error that ended it, so a failed stage says why. Fix stages that died in 0-2 s on a Codex usage limit
+    used to be reported as a plain FAIL (runs.jsonl audit 2026-12-31)."""
+    text = raw = ""
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            raw = line.strip() or raw
+            continue
+        if not isinstance(event, dict):
+            continue
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            text = str(item.get("text", ""))
+        elif event.get("type") == "error" and event.get("message"):
+            text = str(event["message"])
+        elif event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            text = str(event["error"].get("message") or text)
+    return (text or raw).strip()[-300:]
+def stage_error(summary, message):
+    """The error for a stage no author could finish: with the worker's last words, and ENVIRONMENT_ERROR when it was a usage limit."""
+    said = next((x.get("last_message") or x.get("error") for x in reversed(summary["stages"]) if x.get("last_message") or x.get("error")), "")
+    if QUOTA_TEXT.search(said):
+        return EnvironmentDispatchError(message + ": " + said + "; the task is not at fault: rerun after the reset or with another author, from the kept patch with --seed-patch")
+    return DispatchError(message + ("; last message: " + said if said else ""))
 QUOTA_TEXT = re.compile(r"(?i)you.ve hit your usage limit|usage limit reached")
-QUOTA_RESET = re.compile(r"(?i)try again at (\d{1,2}):(\d{2})\s*([AP]M)")
+QUOTA_RESET = re.compile(r"(?i)try again at (?:([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? )?(\d{1,2}):(\d{2})\s*([AP]M)")
+MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 def quota_reset_epoch(out, now=None):
-    """Epoch of the reset time Codex printed ('try again at 6:17 AM', local time), the next such moment after now; None when the text has none."""
+    """Epoch of the reset time Codex printed ('try again at 6:17 AM' or, seen 2026-12-30, 'try again at Dec 31st, 2026 2:57 AM'; local time), without a date the next such moment after now; None when the text has none."""
     match = QUOTA_RESET.search(out)
     if not match:
         return None
     now = now or time.time()
-    hour, minute, mer = int(match.group(1)) % 12, int(match.group(2)), match.group(3).upper()
+    hour, minute, mer = int(match.group(4)) % 12, int(match.group(5)), match.group(6).upper()
     hour += 12 if mer == "PM" else 0
+    if match.group(1) and match.group(1).lower() in MONTHS:
+        return time.mktime((int(match.group(3)), MONTHS.index(match.group(1).lower()) + 1, int(match.group(2)), hour, minute, 0, 0, 0, -1))
     t = time.localtime(now)
     epoch = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, minute, 0, 0, 0, -1))
     return epoch if epoch > now else epoch + 86400
@@ -747,7 +823,7 @@ def note_codex_quota(out):
     run(cmd, timeout=15, check=False)
     return True
 def codex_thread_id(out):
-    """thread_id of the last thread.started event: a later fix can resume that Codex session."""
+    """thread_id of the last thread.started event, to resume that Codex session."""
     thread = None
     for line in out.splitlines():
         try:
@@ -780,23 +856,14 @@ def codex_model():
         match = re.match(r"gpt-(\d+(?:\.\d+)*)-luna$", slug)
         return tuple(int(x) for x in match.group(1).split(".")) if match else ()
     return max(models, key=version)
-def free_prescreen(args, taskdir, outdir, prompt, patch):
-    if secret_reason(args.wt, prompt, patch, allowed=[]):
-        return {"result": "SKIPPED", "reason": "secret scan failed closed"}
-    review = "Advisory only. Review only this diff. Return concise findings; no tools or commands.\n\n" + patch
-    (taskdir / "prescreen").mkdir()
-    model = opencode_model(); isolated = taskdir / "prescreen" / "opencode"; isolated.mkdir(); (isolated / "TASK.md").write_text(review, encoding="utf-8")
-    cmd = tool_cmd("opencode", "DISPATCH_OPENCODE", "run", "--dir", str(isolated.resolve()), "--model", model, "--agent", "free-reader", "Task is in ./TASK.md. Read it and give advisory findings.")
-    config = isolated / "opencode.json"; shutil.copyfile(ROOT / "opencode-free-worker.json", config)
-    worker_env = safe_worker_env(taskdir / "gh-config-empty"); worker_env["OPENCODE_CONFIG"] = str(config)
-    worker_env["PWD"] = worker_env["OLDPWD"] = str(isolated.resolve()); code, seconds, _ = execute(cmd, isolated, outdir / "prescreen_opencode.log", 180, env=worker_env); breaches = isolation_breaches(outdir / "prescreen_opencode.log", isolated)
-    if breaches: return {"result": "FAILED", "reason": "isolation breach", "isolation_breach": True, "offending_paths": breaches}
-    return {"result": "ADVISORY" if code == 0 else "SKIPPED", "pool": "opencode", "seconds": seconds}
-def codex_effort():
-    """Codex reasoning effort for run authors and review rounds: medium unless the
-    Owner explicitly authorized more (DISPATCH_CODEX_EFFORT=high|xhigh|max)."""
-    value = os.environ.get("DISPATCH_CODEX_EFFORT", "medium").strip().lower()
-    return value if value in ("medium", "high", "xhigh", "max") else "medium"
+def codex_effort(role="author", hard=False):
+    """Codex reasoning effort (v4.11.0, 2026-12-19, after a day of 0 reasoning tokens at medium).
+    Default: authors and ask medium, review rounds high; a task marked --hard uses xhigh for both.
+    DISPATCH_CODEX_EFFORT=medium|high|xhigh|max set by the Owner overrides everything."""
+    value = os.environ.get("DISPATCH_CODEX_EFFORT", "").strip().lower()
+    if value in ("medium", "high", "xhigh", "max"):
+        return value
+    return "xhigh" if hard else ("high" if role == "review" else "medium")
 
 # Codex stages stop when the worker goes silent, not at a fixed length: a fixed 900 s cap killed ~10% of Codex write stages
 # (21 of ~206, 2026-10/11) that were still working. The total cap and the run's --max-minutes deadline still apply.
@@ -817,26 +884,30 @@ FIX_RULES = ("Each finding is one example of a rule the change gets wrong. Fix t
 # Source: 2026-12-19 audit of the 15 v4.9.0 runs that ended "all authors failed or returned no diff": repo AGENTS.md rules ("git fetch", "create a branch")
 # made Codex run git inside a sandbox that cannot write the shared .git (4 runs), and authors re-ran long test suites that the runner runs anyway (6 runs hit the 2700 s cap).
 AUTHOR_RUNNER_RULES = ("\n\nRunner rules (they override any repository rule about branches, fetching or committing): the runner owns git. Do not run git fetch, pull, checkout, switch, branch, commit, "
-                       "stash or reset, and do not change HEAD; only edit files in the current worktree. Keep each file's existing line endings and encoding. Do not run the full test suite more than once.")
+                       "stash or reset, and do not change HEAD (read-only git such as status, diff and log is fine); only edit files in the current worktree. Keep each file's existing line endings and encoding. Do not run the full test suite more than once. Let pytest use its default temp folder; never point --basetemp into the worktree.")
 def fix_prompt(prompt, findings):
     return prompt + "\nAddress these review findings:\n" + json.dumps(findings, ensure_ascii=False) + "\n" + FIX_RULES
 
 
 SEVERITIES = ("high", "medium", "low")
+# Source: runs.jsonl audit 2026-12-31. 16 runs since v4.9 ended BLOCKED; nearly all were held by one medium finding per round on input the code never
+# receives (10**100, a hand-broken state file, an absurdly large input), and the finished work was thrown away.
+SEVERITY_RULE = ("Severity: high = a requirement of the task that is missing or wrong, wrong results, data loss, a security hole, or a crash on a normal path; "
+                 "medium = wrong behavior on an edge case that the real callers or data of this repository can produce: name where that input comes from; "
+                 "low = style, naming, wording, speculation, and input nobody sends: hand-corrupted files, absurd sizes or numbers, hardware failure, callers that do not exist. ")
 REVIEW_FULL = ("You are the only full review this change gets; later rounds only verify fixes. Read the whole diff and list every real defect now, not only the first few. "
                "For each finding give the concrete failing scenario: the input or state and the wrong result. "
-               "Severity: high = wrong results, data loss, a security hole, or a crash on a normal path; medium = wrong behavior on an edge case that can happen in real use, or a missing test for behavior this change adds; "
-               "low = style, naming, wording, speculation, or anything you cannot tie to a failing scenario. Never report a preference as medium or high.")
+               + SEVERITY_RULE + "A missing test for behavior this change adds is medium. Never report a preference as medium or high.")
 REVIEW_VERIFY = ("This is a verification round. A full review already ran; its blocking findings are listed below, and the author then made the fix diff below. Report only: "
                  "(1) a previous finding that is still not fixed, origin \"unfixed\"; (2) a defect the fix diff introduced, origin \"fix\"; "
                  "(3) another defect in the original change, origin \"new\", only with a concrete failing scenario (specific input and the wrong result); without one, give it severity low or leave it out. "
-                 "Severity: high = wrong results, data loss, a security hole, or a crash on a normal path; medium = wrong behavior on an edge case that can happen in real use; low = everything else.")
+                 + SEVERITY_RULE)
+# Source: 7 runs since v4.9 (audit 2026-12-31) were approved, then lost because the check after the default branch moved was another full review.
+REVIEW_INTEGRATED = ("This change already passed a full review and its tests. Since then the default branch moved; the diff below is the change on top of the new default branch, and the upstream changes "
+                     "that touch the same files or the project rules follow. Report only defects caused by the combination: a call, name, format or rule that upstream changed and this change still "
+                     "uses the old way, or upstream work this change undoes. Do not review the change itself again. No such defect means an empty list. " + SEVERITY_RULE)
 
-def resume_fix_prompt(findings):
-    """Short fix prompt for a resumed Codex session, which already has the task and the acceptance command."""
-    return "Address these review findings on the change you made:\n" + json.dumps(findings, ensure_ascii=False) + "\n" + FIX_RULES
-
-def review_request(wt, base, sha, prompt, prior=None, fix_base=None):
+def review_request(wt, base, sha, prompt, prior=None, fix_base=None, upstream=None):
     """Return (text, schema). prior = the blocking findings the last fix was meant to address: then this is a verification round."""
     patch = git(wt, "diff", "--no-ext-diff", "--no-textconv", base + "..." + sha, timeout=30)
     if SECRET.search(patch):
@@ -845,7 +916,7 @@ def review_request(wt, base, sha, prompt, prior=None, fix_base=None):
     required = ["file", "line", "severity", "scenario"]
     head = prompt + "\nExact commit: " + sha + "\n"
     if prior is None:
-        text = head + REVIEW_FULL + "\nReturn JSON object {\"findings\":[{\"file\":string,\"line\":integer,\"severity\":\"high\"|\"medium\"|\"low\",\"scenario\":string}]}\n\n" + patch
+        text = head + (REVIEW_FULL if upstream is None else REVIEW_INTEGRATED) + "\nReturn JSON object {\"findings\":[{\"file\":string,\"line\":integer,\"severity\":\"high\"|\"medium\"|\"low\",\"scenario\":string}]}\n\n" + patch + ("" if upstream is None else "\n\nUpstream changes:\n" + upstream)
     else:
         props["origin"] = {"type": "string", "enum": ["unfixed", "fix", "new"]}
         required.append("origin")
@@ -857,15 +928,16 @@ def review_request(wt, base, sha, prompt, prior=None, fix_base=None):
     schema = {"type": "object", "required": ["findings"], "properties": {"findings": {"type": "array", "items": {"type": "object", "required": required, "properties": props, "additionalProperties": False}}}, "additionalProperties": False}
     return text, schema
 
-def codex_review(wt, base, sha, prompt, outdir, stage, effort="medium", prior=None, fix_base=None):
-    content, schema_obj = review_request(wt, base, sha, prompt, prior, fix_base)
+def codex_review(wt, base, sha, prompt, outdir, stage, effort="medium", prior=None, fix_base=None, upstream=None):
+    content, schema_obj = review_request(wt, base, sha, prompt, prior, fix_base, upstream)
     outdir.mkdir(parents=True, exist_ok=True)
     schema = outdir / "review.schema.json"
     schema.write_text(json.dumps(schema_obj), encoding="utf-8")
     model = codex_model()
     cmd = tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "--output-schema", str(schema), "-s", "read-only", "-m", model, "-c", "model_reasoning_effort=" + effort, "-C", str(wt), "--skip-git-repo-check", "-")
     code, seconds, out = execute(cmd, wt, outdir / (stage + ".log"), codex_stage_timeout(effort), content, env=safe_worker_env(outdir / "gh-config-empty"), idle=codex_idle_timeout())
-    note_codex_quota(out)
+    if code:
+        note_codex_quota(last_message(out))
     final = None
     for line in out.splitlines():
         try:
@@ -876,6 +948,8 @@ def codex_review(wt, base, sha, prompt, outdir, stage, effort="medium", prior=No
             item = event.get("item", {})
             final = item.get("text") if isinstance(item, dict) else None
     if code or not isinstance(final, str) or not final.strip():
+        if QUOTA_TEXT.search(last_message(out)):
+            raise EnvironmentDispatchError("reviewer stopped: " + last_message(out) + "; rerun after the reset or with another --reviewer, from the kept patch with --seed-patch")
         raise DispatchError("review failed or final message empty/unparseable")
     try:
         result = json.loads(final)
@@ -1003,12 +1077,17 @@ def integrate_moved_main(a, outdir, branch, origin_default, origin_sha, base_sha
             summary["accept_log"] = str(outdir / "accept_integrated.log")
             raise DispatchError("acceptance fails after integrating the moved default branch (exit %d); see %s" % (rc, outdir / "accept_integrated.log"))
         if (overlap or rules) and a.reviewer != "none":
+            upstream_diff = git(a.wt, "diff", "--no-ext-diff", "--no-textconv", origin_sha, new_sha, "--", *(overlap + rules), timeout=30)
+            if SECRET.search(upstream_diff):
+                upstream_diff = "(not shown: secret-like content) files: " + ", ".join(overlap + rules)
+            upstream_diff = upstream_diff[:60000]
             if a.reviewer in claude_models:
-                findings, sec, model = claude_review(a.wt, new_sha, merged, "Review task: " + prompt, a.accept_tmp.parent, outdir, "review_integrated", a.reviewer)
+                findings, sec, model = claude_review(a.wt, new_sha, merged, review_task(prompt, summary), a.accept_tmp.parent, outdir, "review_integrated", a.reviewer, upstream=upstream_diff)
             else:
-                findings, sec, model = codex_review(a.wt, new_sha, merged, "Review task: " + prompt, outdir, "review_integrated", codex_effort())
-            blocking = [f for f in findings if str(f.get("severity", "")).lower() != "low"]
-            summary["stages"].append({"pool": a.reviewer if a.reviewer in claude_models else "codex", "stage": "review", "model": model, "seconds": sec, "round": "integrated", "mode": "full", "result": "OK" if not blocking else "FINDINGS"})
+                findings, sec, model = codex_review(a.wt, new_sha, merged, review_task(prompt, summary), outdir, "review_integrated", codex_effort("review", getattr(a, "hard", False)), upstream=upstream_diff)
+            blocking = [f for f in findings if f["severity"] == "high"]
+            summary.setdefault("open_findings", []).extend(f for f in findings if f["severity"] == "medium")
+            summary["stages"].append({"pool": a.reviewer if a.reviewer in claude_models else "codex", "stage": "review", "model": model, "seconds": sec, "round": "integrated", "mode": "integrated", "result": "OK" if not blocking else "FINDINGS"})
             if blocking:
                 summary["findings"] = findings
                 summary["state"] = "BLOCKED"
@@ -1168,7 +1247,7 @@ def ask_launch(args, prompt, pairs, folder, outdir):
         full = ask_embedded("codex", prompt, pairs)
         if len(full) > ASK_STDIN_LIMIT:
             raise DispatchError("too large for codex: %d characters, limit %d. Split into several asks" % (len(full), ASK_STDIN_LIMIT))
-        code, seconds, out = execute(tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "-s", "read-only", "-m", model, "-c", "model_reasoning_effort=medium", "-C", str(folder), "--skip-git-repo-check", "-"), folder, log, args.timeout, full, env=env)
+        code, seconds, out = execute(tool_cmd("codex", "DISPATCH_CODEX", "exec", "--json", "-s", "read-only", "-m", model, "-c", "model_reasoning_effort=" + codex_effort("ask", getattr(args, "hard", False)), "-C", str(folder), "--skip-git-repo-check", "-"), folder, log, args.timeout, full, env=env)
         return code, seconds, out, model
     for src, name in pairs:
         dst = folder / "input" / name
@@ -1277,13 +1356,13 @@ def main(argv=None):
     p.add_argument("--no-trailer", action="store_true")
     p.add_argument("--base")
     p.add_argument("--final-max", action="store_true")
+    p.add_argument("--hard", action="store_true", help="difficult task: Codex author and review use xhigh (default: author medium, review high); DISPATCH_CODEX_EFFORT still overrides")
     p.add_argument("--allow-empty", action="store_true")
     p.add_argument("--accept-timeout", type=int, default=600, help="seconds one acceptance run may take (default 600, max 3600); 10 baseline checks 2026-11/12 hit exit 124 at 600 s")
     p.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path(str(pathlib.Path.home() / "worktrees" / "_tmp" / "dispatch-v4" / "tmp")))
     p.add_argument("--no-pr", action="store_true")
     p.add_argument("--max-minutes", type=int, default=90)
     p.add_argument("--may-touch", action="append", default=[], help="adjacent path the change may also need (tests, ledger, interface); accepted and listed as scope_expanded (repeatable)")
-    p.add_argument("--prescreen", action="store_true", help="also run the advisory free pre-screen (off by default: its output feeds no decision)")
     p.add_argument("--model", action="append", default=[], metavar="POOL=MODEL", help="only when the Owner names a model: use MODEL for POOL in every role of this run (repeatable)")
     p.add_argument("--seed-patch", type=pathlib.Path, help="start from a patch kept by an earlier run instead of authoring again; it is still scope-checked and reviewed")
     q = sub.add_parser("ask", help="one named worker reads material and returns text; no branch, commit, review or PR")
@@ -1292,6 +1371,7 @@ def main(argv=None):
     q.add_argument("--prompt", type=pathlib.Path, required=True)
     q.add_argument("--read", action="append", help="file or folder the worker may see (repeatable); copied, never opened in place")
     q.add_argument("--model", help="only when the Owner names a model; Codex otherwise always uses the latest *-luna")
+    q.add_argument("--hard", action="store_true", help="difficult question: Codex uses xhigh instead of medium")
     q.add_argument("--timeout", type=int, default=600, help="seconds")
     q.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path(str(pathlib.Path.home() / "worktrees" / "_tmp" / "dispatch-v4" / "tmp")))
     parser.add_argument("--version", action="version", version="multi-agent-dispatch " + VERSION)
@@ -1370,12 +1450,7 @@ def main(argv=None):
         if policy.get("no_pr"):
             a.no_pr = True
         normalized = []
-        # Project-owned adjacent paths (repos.json may_touch_default, with its source), added only when they exist in this checkout: the
-        # project's own rules ask every change to update them (AGENT_CONTEXT, playbook, tests). 23 of 155 runs 2026-11/12 stopped on exactly these.
-        defaults = [x for x in policy.get("may_touch_default", []) if (a.wt / x).exists() and x not in a.allowed]
-        if defaults:
-            summary["may_touch_default"] = {"paths": defaults, "source": policy.get("may_touch_default_source", "UNKNOWN: repos.json has no source")}
-        for raw in a.allowed + a.may_touch + defaults:
+        for raw in a.allowed + a.may_touch:
             item = pathlib.PurePosixPath(raw.replace("\\", "/"))
             if item.is_absolute() or not item.parts or ".." in item.parts or ":" in item.parts[0] or item == pathlib.PurePosixPath("."):
                 raise DispatchError("--allowed and --may-touch paths must be safe worktree-relative paths")
@@ -1400,9 +1475,13 @@ def main(argv=None):
         if has_remote:
             git(a.wt, "fetch", "origin", timeout=90)
         base_sha = git(a.wt, "rev-parse", base)
-        codex_thread = None  # Codex session of the last Codex author, for DISPATCH_CODEX_RESUME fixes
         origin_result = git(a.wt, "ls-remote", "origin", origin_default.removeprefix("origin/"), timeout=30, check=False) if has_remote else ""
         origin_sha = origin_result.split()[0] if origin_result else base_sha
+        # --base may be a commit (a --seed-patch rerun). A PR needs a branch: 10 finished runs since v4.9 died on "Base ref must be a branch" (audit 2026-12-31).
+        base_branch = base.removeprefix("origin/")
+        pr_base = base if has_remote and git(a.wt, "ls-remote", "--heads", "origin", "refs/heads/" + base_branch, timeout=30, check=False) else origin_default
+        if pr_base != base and run(["git", "-C", str(a.wt), "merge-base", "--is-ancestor", base_sha, origin_sha], check=False).returncode == 0:
+            origin_sha = base_sha  # an older commit: the check for a moved default branch then also covers what landed since
         if not a.allow_extra_worktree and not worktree_slot_ok(a.wt, root):
             raise DispatchError("--wt must match <root>/<repo>/<agent>-work-N (N=1 or 2, agent one of %s/claude), got %s; use --wt auto, or --allow-extra-worktree for a deliberate extra folder" % ("/".join(WORKERS), a.wt))
         resolved = free_task_id(a.task_id, a.out_dir, tmp_root, a.wt, has_remote)
@@ -1450,9 +1529,7 @@ def main(argv=None):
         started = True
         git(a.wt, "switch", "-c", branch, base_sha)
         prompt = a.prompt.read_text(encoding="utf-8")
-        if summary.get("may_touch_default"):
-            prompt += chr(10) * 2 + "Project defaults also permit changes to: " + ", ".join(summary["may_touch_default"]["paths"]) + ". Touch them only where this task needs it (required doc sync, tests of the changed code); reviewers: flag any change there that does not serve this task." + chr(10)
-        author_prompt = prompt + AUTHOR_RUNNER_RULES + "\n\nAcceptance command the runner will run from the worktree root after you finish:\n" + a.accept + "\nMake it pass. Run only the quick tests that cover the files you change; the runner runs the full acceptance command itself."
+        author_prompt = prompt + scope_rules(a) + AUTHOR_RUNNER_RULES + "\n\nAcceptance command the runner will run from the worktree root after you finish:\n" + a.accept + "\nMake it pass. Run only the quick tests that cover the files you change; the runner runs the full acceptance command itself."
         author_pool = None
         register_task(a.task_id, "dispatch", prompt[:100])
         # Baseline: the acceptance command must pass on the unchanged base before any author is paid. Of 37 acceptance
@@ -1486,10 +1563,17 @@ def main(argv=None):
         if a.seed_patch:
             summary["seeded_from"] = pathlib.Path(a.seed_patch).resolve().parent.name  # recover.patch/partial_*.patch sit in <out>/<task_id>/: a stable retry link  # recovery: reuse kept work instead of paying an author again; it is untrusted and goes through every check below
             applied = run(["git", "-C", str(a.wt), "apply", "--whitespace=nowarn", str(a.seed_patch)], check=False)
+            if applied.returncode:  # the base moved since the patch was made (5 runs, audit 2026-12-31): merge it like git would
+                merged = run(["git", "-C", str(a.wt), "apply", "--3way", "--whitespace=nowarn", str(a.seed_patch)], check=False)
+                if merged.returncode:
+                    reset_slot(a.wt)
+                else:
+                    git(a.wt, "reset", "-q")  # --3way stages what it writes; every later step expects plain worktree edits
+                    applied = merged
             if applied.returncode:
                 raise DispatchError("seed patch does not apply on base " + base_sha[:12] + " (made on another commit? pass --base <that commit> or rebase the patch): "
                                     + (applied.stderr or applied.stdout).strip()[:160])
-            names, outside = split_scope(a.wt, base_sha, allowed)
+            names, outside = admit_scope(a, base_sha, allowed, policy, "seed", summary)
             if outside:
                 reset_slot(a.wt)
                 raise ScopeDecisionError("seed patch touches paths outside --allowed/--may-touch: " + ", ".join(outside))
@@ -1510,14 +1594,12 @@ def main(argv=None):
                 after_reflog = git(a.wt, "reflog", "-n", "20", "--format=%gs", "HEAD")
                 if before != after or after_reflog != reflog and any(line.startswith("commit:") for line in after_reflog.splitlines()):
                     raise DispatchError("worker-made commit detected")
-                names, outside = split_scope(a.wt, base_sha, allowed)
+                names, outside = admit_scope(a, base_sha, allowed, policy, pool, summary) if code == 0 else split_scope(a.wt, base_sha, allowed)
                 if code == 0 and names and not outside:
                     author_pool = pool
-                    if pool == "codex":
-                        codex_thread = codex_thread_id(out)
-                    summary["stages"].append({"pool": pool, "stage": "author", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OK"})
+                    summary["stages"].append({"pool": pool, "stage": "author", "model": model, **({"effort": codex_effort("author", getattr(a, "hard", False))} if pool == "codex" else {}), "seconds": sec, "tokens": token_count(out), "result": "OK"})
                     break
-                stage = {"pool": pool, "stage": "author", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OUT_OF_SCOPE" if outside else "FAILED_OR_EMPTY"}
+                stage = {"pool": pool, "stage": "author", "model": model, **({"effort": codex_effort("author", getattr(a, "hard", False))} if pool == "codex" else {}), "seconds": sec, "tokens": token_count(out), "result": "OUT_OF_SCOPE" if outside else "FAILED_OR_EMPTY", "last_message": last_message(out)}
                 if names or outside:
                     # Keep the work before clearing the slot: a later run can resume from it with --seed-patch instead of re-authoring.
                     stage["partial_patch"] = str(keep_patch(a.wt, base_sha, outdir / ("partial_author_" + pool + ".patch")))
@@ -1539,20 +1621,12 @@ def main(argv=None):
                 for f in sorted({f for x in out_of_scope for f in x["files"]}): resume += ["--may-touch", f]
                 summary["resume_hint"] = subprocess.list2cmdline(resume) + "  (judge each --may-touch file first; drop those the task does not need; add --reviewer/--author flags as before)"
                 raise ScopeDecisionError("author changed paths outside --allowed/--may-touch: " + ", ".join(sorted({f for x in out_of_scope for f in x["files"]})) + "; patch kept, see out_of_scope in summary")
-            raise DispatchError("all authors failed or returned no diff")
+            raise stage_error(summary, "all authors failed or returned no diff")
         summary["author"] = author_pool
         hardlinks(a.wt, allowed)
         sha = commit(a.wt, base_sha, allowed, a.title, commit_trailer, a.allow_empty)
         summary["final_sha"] = sha
         summary["scope_expanded"] = sorted(n for n in changed(a.wt, base_sha) if not any(pathlib.PurePosixPath(n) == c or c in pathlib.PurePosixPath(n).parents for c in core))
-        if a.prescreen and author_pool in FREE_POOLS and not a.reviewer:
-            if pool_status.get("opencode") == "AVAILABLE":
-                result = free_prescreen(a, taskdir, outdir, prompt, diff(a.wt, base_sha))
-                summary["stages"].append({"stage": "prescreen", **result})
-                if result.get("isolation_breach"):
-                    summary["isolation_breach"] = True; summary["isolation_breach_paths"] = result["offending_paths"]
-            else:
-                summary["stages"].append({"stage": "prescreen", "result": "SKIPPED", "reason": "no available free pool"})
         visibility = "UNKNOWN"
         gh = (resolve_tool("gh", "DISPATCH_GH") if os.environ.get("DISPATCH_GH") or shutil.which("gh") else None) if not a.no_pr else None
         if not gh and not a.no_pr:
@@ -1569,7 +1643,7 @@ def main(argv=None):
         if gh and visibility == "PRIVATE":
             git(a.wt, "push", "-u", "origin", branch, timeout=90)
             pushed = True
-            summary["pr_url"] = create_pr(gh, a.wt, a.title, body, branch, base)
+            summary["pr_url"] = create_pr(gh, a.wt, a.title, body, branch, pr_base)
         docs_only = a.lane == "low" and all(pathlib.PurePosixPath(n).suffix.lower() in {".md", ".rst", ".txt"} for n in changed(a.wt, base_sha))
         accepted = False
         accept_fixes = [0]
@@ -1587,7 +1661,7 @@ def main(argv=None):
                 for pool in [x for x in [author_pool] + [x for x in pools if x != author_pool] if x in AUTHORS and x not in EXTERNAL_POOLS]:
                     try:
                         code, sec, out, model = author(pool, a, fix_text, taskdir, outdir, "accept_fix_%d_%s" % (accept_fixes[0], pool), policy)
-                        names, outside = split_scope(a.wt, base_sha, allowed)
+                        names, outside = admit_scope(a, base_sha, allowed, policy, pool, summary) if code == 0 else split_scope(a.wt, base_sha, allowed)
                         if code == 0 and names and not outside:
                             hardlinks(a.wt, allowed)
                             sha = commit(a.wt, base_sha, allowed, a.title, commit_trailer, False)
@@ -1597,7 +1671,7 @@ def main(argv=None):
                             summary["stages"].append({"pool": pool, "stage": "accept_fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OK"})
                             fixed = True
                         else:
-                            item = {"pool": pool, "stage": "accept_fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OUT_OF_SCOPE" if outside else "FAILED_OR_EMPTY"}
+                            item = {"pool": pool, "stage": "accept_fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OUT_OF_SCOPE" if outside else "FAILED_OR_EMPTY", "last_message": last_message(out)}
                             if names or outside:
                                 item["partial_patch"] = str(keep_patch(a.wt, base_sha, outdir / ("partial_accept_fix_%d_%s.patch" % (accept_fixes[0], pool))))
                                 reset_slot(a.wt)
@@ -1609,7 +1683,8 @@ def main(argv=None):
                         summary["stages"].append(isolation_error(ex, "accept_fix", pool, summary))
                     break
                 if not fixed:
-                    break
+                    summary["accept_log"] = str(log_file)
+                    raise stage_error(summary, "accept failed (exit %d) and its fix stage failed" % rc)
                 stage = "accept_retry_%d" % accept_fixes[0]
                 rc, secs, changed_after = run_accept_checked(a, outdir, stage)
                 summary["stages"].append({"pool": "runner", "stage": "accept", "seconds": secs, "exit_code": rc, "result": "OK" if rc == 0 else "FAILED"})
@@ -1620,47 +1695,49 @@ def main(argv=None):
         if docs_only or author_pool in ("codex", "seed"):
             sha = accept_gate("accept", sha)
             accepted = True
-        clean = a.reviewer == "none" or (docs_only and author_pool == "codex" and not a.reviewer)
+        clean = a.reviewer == "none" or (docs_only and author_pool == "codex" and not a.reviewer and not summary.get("scope_admitted"))
         if a.reviewer == "none":
             summary["stages"].append({"stage": "review", "result": "SKIPPED", "reason": "--reviewer none"})
             summary["not_verified"].append("no review: requested with --reviewer none")
         round_no = 0
         prior = None  # blocking findings the last fix addressed; set, the next round only verifies them
         reviewed_sha = None
+        open_findings, left, disputed = [], [], ""
         while not clean and round_no < 3:
             round_no += 1
             findings = None
             mode = "full" if prior is None else "verify"
             if a.reviewer in REVIEW_UNTRACKED:
-                findings, sec, model = claude_review(a.wt, base_sha, sha, "Review task: " + prompt, taskdir, outdir, "review_" + str(round_no), a.reviewer, prior=prior, fix_base=reviewed_sha)
+                findings, sec, model = claude_review(a.wt, base_sha, sha, review_task(prompt, summary, getattr(a, "unfinished", "")), taskdir, outdir, "review_" + str(round_no), a.reviewer, prior=prior, fix_base=reviewed_sha)
                 summary["stages"].append({"pool": a.reviewer, "stage": "review", "model": model, "seconds": sec, "tokens": token_count((outdir / ("review_" + str(round_no) + ".log")).read_text(encoding="utf-8", errors="replace")), "round": round_no, "mode": mode, "result": "OK"})
             if findings is None:
-                effort = "max" if a.final_max and round_no == 3 else codex_effort()
-                findings, sec, model = codex_review(a.wt, base_sha, sha, "Review task: " + prompt, outdir, "review_" + str(round_no), effort, prior=prior, fix_base=reviewed_sha)
-                summary["stages"].append({"pool": "codex", "stage": "review", "model": model, "seconds": sec, "tokens": token_count((outdir / ("review_" + str(round_no) + ".log")).read_text(encoding="utf-8", errors="replace")), "round": round_no, "mode": mode, "result": "OK"})
+                effort = "max" if a.final_max and round_no == 3 else codex_effort("review", getattr(a, "hard", False))
+                findings, sec, model = codex_review(a.wt, base_sha, sha, review_task(prompt, summary, getattr(a, "unfinished", "")), outdir, "review_" + str(round_no), effort, prior=prior, fix_base=reviewed_sha)
+                summary["stages"].append({"pool": "codex", "stage": "review", "model": model, "effort": effort, "seconds": sec, "tokens": token_count((outdir / ("review_" + str(round_no) + ".log")).read_text(encoding="utf-8", errors="replace")), "round": round_no, "mode": mode, "result": "OK"})
             summary["finding_history"].append({"round": round_no, "findings": findings})
             summary["findings"] = findings
             blocking = [f for f in findings if str(f.get("severity", "")).lower() != "low"]
             from_final = False
             if not blocking and a.final_max and not docs_only and round_no < 3 and (not findings or any(str(f.get("severity", "")).lower() == "low" for f in findings)):
-                final_findings, final_sec, final_model = codex_review(a.wt, base_sha, sha, "Review task: " + prompt, outdir, "review_final_max", "max")
+                final_findings, final_sec, final_model = codex_review(a.wt, base_sha, sha, review_task(prompt, summary), outdir, "review_final_max", "max")
                 summary["stages"].append({"pool": "codex", "stage": "review", "model": final_model, "seconds": final_sec, "tokens": token_count((outdir / "review_final_max.log").read_text(encoding="utf-8", errors="replace")), "round": round_no, "mode": "full", "effort": "max", "result": "OK"})
                 findings = final_findings
                 summary["finding_history"].append({"round": round_no, "final_max": True, "findings": findings})
                 summary["findings"] = findings
                 blocking = [f for f in findings if str(f.get("severity", "")).lower() != "low"]
                 from_final = True
-            if not blocking:
+            # Mediums that are new in a verification round start no further round: they are kept as open findings. Highs always do.
+            to_fix = [f for f in blocking if prior is None or from_final or f["severity"] == "high" or f.get("origin") != "new"]
+            open_findings = [f for f in open_findings if f not in blocking] + [f for f in blocking if f not in to_fix]
+            if not to_fix:
                 clean = True
                 break
             # A verification round that finds MORE blocking defects than the fix was meant to remove is diverging; stop.
             # An equal count continues: replaying 2026-10/11 runs, ">=" stopped 3 runs that later passed, ">" stopped none (audit 2026-11-13).
-            if prior is not None and not from_final and len(blocking) > len(prior):
-                summary["state"] = "BLOCKED"
-                raise DispatchError("review findings are not converging: %d blocking after round %d, %d before; stopped" % (len(blocking), round_no, len(prior)))
-            if round_no == 3:
+            if round_no == 3 or prior is not None and not from_final and len(to_fix) > len(prior):
+                left = to_fix
                 break
-            fix_prompt_text = fix_prompt(author_prompt, blocking)
+            fix_prompt_text = fix_prompt(author_prompt, to_fix)
             reviewed = sha  # the commit these findings are about; the next verification round diffs from it
             fixed = False
             failed_attempt = False
@@ -1671,29 +1748,22 @@ def main(argv=None):
                         if reason:
                             summary["stages"].append({"pool": pool, "stage": "fix", "result": "SKIPPED", "reason": reason})
                             continue
-                    resumed = False
-                    if pool == "codex" and codex_thread and os.environ.get("DISPATCH_CODEX_RESUME") == "1":  # off by default: the resumed session keeps the author's context
-                        code, sec, out, model = author(pool, a, resume_fix_prompt(blocking), taskdir, outdir, "fix_%d_%s_resume" % (round_no, pool), policy, resume=codex_thread)
-                        resumed = True
-                        if code and not changed(a.wt, "HEAD"):
-                            summary["stages"].append({"pool": pool, "stage": "fix", "result": "RESUME_FAILED", "seconds": sec, "tokens": token_count(out)})
-                            code, sec, out, model = author(pool, a, fix_prompt_text, taskdir, outdir, "fix_%d_%s" % (round_no, pool), policy)
-                            resumed = False
-                    else:
-                        code, sec, out, model = author(pool, a, fix_prompt_text, taskdir, outdir, "fix_%d_%s" % (round_no, pool), policy)
-                    names, outside = split_scope(a.wt, base_sha, allowed)
+                    code, sec, out, model = author(pool, a, fix_prompt_text, taskdir, outdir, "fix_%d_%s" % (round_no, pool), policy)
+                    names, outside = admit_scope(a, base_sha, allowed, policy, pool, summary) if code == 0 else split_scope(a.wt, base_sha, allowed)
                     pending = changed(a.wt, "HEAD")  # this fix's own edits, on top of the last trusted commit
-                    if code == 0 and names and not outside:
+                    if code == 0 and pending and names and not outside:
                         hardlinks(a.wt, allowed)
                         sha = commit(a.wt, base_sha, allowed, a.title, commit_trailer, False)
                         summary["final_sha"] = sha
-                        if pool == "codex":
-                            codex_thread = codex_thread_id(out) or codex_thread
-                        summary["stages"].append({"pool": pool, "stage": "fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OK", **({"resumed": True} if resumed else {})})
+                        summary["stages"].append({"pool": pool, "stage": "fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OK"})
                         fixed = True
                         break
+                    if code == 0 and not pending and not outside:
+                        disputed = last_message(out) or "no reason given"
+                        summary["stages"].append({"pool": pool, "stage": "fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "NO_CHANGE", "last_message": disputed})
+                        break
                     failed_attempt = True
-                    stage = {"pool": pool, "stage": "fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OUT_OF_SCOPE" if outside else "FAILED_OR_EMPTY"}
+                    stage = {"pool": pool, "stage": "fix", "model": model, "seconds": sec, "tokens": token_count(out), "result": "OUT_OF_SCOPE" if outside else "FAILED_OR_EMPTY", "last_message": last_message(out)}
                     if pending:
                         stage["partial_patch"] = str(keep_patch(a.wt, base_sha, outdir / ("partial_fix_%d_%s.patch" % (round_no, pool))))
                         reset_slot(a.wt)
@@ -1704,20 +1774,26 @@ def main(argv=None):
                     if isinstance(ex, ModelLookupError): raise
                     failed_attempt = True
                     summary["stages"].append(isolation_error(ex, "fix", pool, summary))
+            if disputed:  # the author looked and changed nothing: the findings stay open and the reviewer's word stands
+                left = to_fix
+                break
             if not fixed:
-                raise DispatchError("fix stage failed; cannot accept later clean review")
+                raise stage_error(summary, "fix stage failed; cannot accept later clean review")
             if failed_attempt:
                 summary["state"] = "BLOCKED"
                 raise DispatchError("a failed fix attempt prevents PASS")
-            prior, reviewed_sha = blocking, reviewed  # the next round verifies exactly this fix
+            prior, reviewed_sha = to_fix, reviewed  # the next round verifies exactly this fix
             if docs_only or author_pool in ("codex", "seed"):
                 sha = accept_gate("accept_fix_" + str(round_no), sha)
                 accepted = True
             if pushed:
                 git(a.wt, "push", "origin", branch, timeout=90)
         if not clean:
-            summary["state"] = "BLOCKED"
-            raise DispatchError("review findings remain after three rounds")
+            if any(f["severity"] == "high" for f in left):
+                summary["state"] = "BLOCKED"
+                raise DispatchError("high review findings remain after round %d%s" % (round_no, " (the author changed nothing: " + disputed + ")" if disputed else ""))
+            open_findings += left
+        summary["open_findings"] = open_findings
         if not accepted:
             rc, secs, changed_after = run_accept_checked(a, outdir, "accept")
             summary["stages"].append({"pool": "runner", "stage": "accept", "seconds": secs, "exit_code": rc, "result": "OK" if rc == 0 else "FAILED"})
@@ -1733,7 +1809,7 @@ def main(argv=None):
             git(a.wt, "push", "-u", "origin", branch, timeout=90)
             pushed = True
         if gh and not summary["pr_url"]:
-            summary["pr_url"] = create_pr(gh, a.wt, a.title, body, branch, base)
+            summary["pr_url"] = create_pr(gh, a.wt, a.title, body, branch, pr_base)
         summary["final_sha"] = git(a.wt, "rev-parse", "HEAD")
         summary["diff_sha256"] = hashlib.sha256(diff(a.wt, base_sha).encode("utf-8")).hexdigest()
         if has_remote:
@@ -1741,8 +1817,14 @@ def main(argv=None):
             if final_default != origin_sha:  # moved again after the integration check: the PR targets the branch, so record it, do not discard finished work
                 summary["not_verified"].append("default branch moved again after the integration check (" + origin_sha[:12] + " -> " + final_default[:12] + ")")
         summary["reviewer"] = a.reviewer or "default"
+        if getattr(a, "unfinished", ""):
+            summary["not_verified"].append("the author's last message says work is left: " + a.unfinished)
         summary["scope_expanded"] = sorted(n for n in changed(a.wt, base_sha) if not any(pathlib.PurePosixPath(n) == c or c in pathlib.PurePosixPath(n).parents for c in core))
-        summary["state"] = "PASS_UNREVIEWED" if a.reviewer == "none" else "PASS"
+        summary["state"] = "PASS_UNREVIEWED" if a.reviewer == "none" else "PASS_WITH_FINDINGS" if summary.get("open_findings") else "PASS"
+        if summary.get("open_findings") and gh and summary["pr_url"] and visibility == "PRIVATE":
+            note = "Open review findings, to be fixed or refuted before merge:\n\n" + "\n".join("- `%s:%s` (%s) %s" % (f["file"], f["line"], f["severity"], f["scenario"]) for f in summary["open_findings"])
+            if run(gh + ["pr", "comment", summary["pr_url"], "--body", note[:20000]], cwd=a.wt, timeout=30, check=False).returncode:
+                summary["not_verified"].append("open findings not posted on the PR; they are in summary.json")
     except Exception as ex:
         error = str(ex)
         summary["error"] = re.sub(r"(?i)(https?://)[^/@\s]+@", r"\1[redacted]@", error)
@@ -1784,6 +1866,8 @@ def main(argv=None):
             if error:
                 summary["cleanup_failed"] = str(taskdir)
                 summary["not_verified"].append("temporary folder removal failed: " + error)
+        if getattr(a, "nudges", None):
+            summary["nudges"] = a.nudges
         summary["seconds"] = round(time.monotonic() - start, 2)
         if not started:
             summary["preflight_only"] = True
@@ -1797,7 +1881,7 @@ def main(argv=None):
             print("summary write failed: " + str(ex), file=sys.stderr)
         if not output_collision:
             total_tokens = sum(s.get("tokens", 0) for s in summary["stages"])
-            print(json.dumps({"state": summary["state"], "author": summary["author"], "rounds": sum(s.get("stage") == "review" for s in summary["stages"]), "tokens": total_tokens, "open_findings": len(summary["findings"]), "task_id": a.task_id, **({"slot": summary["slot"]} if "slot" in summary else {}), **({"error": summary["error"][:120]} if summary.get("error") else {}), "summary": None if old_output else str(summary_path)}, ensure_ascii=False))
+            print(json.dumps({"state": summary["state"], "author": summary["author"], "rounds": sum(s.get("stage") == "review" for s in summary["stages"]), "tokens": total_tokens, "open_findings": len(summary.get("open_findings", summary["findings"])), "task_id": a.task_id, **({"slot": summary["slot"]} if "slot" in summary else {}), **({"error": summary["error"][:120]} if summary.get("error") else {}), "summary": None if old_output else str(summary_path)}, ensure_ascii=False))
     return 0 if summary["state"] in PASS_STATES else 1
 if __name__ == "__main__":
     raise SystemExit(main())

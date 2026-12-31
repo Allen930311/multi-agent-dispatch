@@ -21,7 +21,7 @@ COOLDOWN = {'opencode': 30 * 60, 'codex': 5 * 3600}
 QUOTA_RE = re.compile(r'quota|429|rate.?limit|usage.?limit|exhaust|too many requests', re.I)
 DOWN_RE = re.compile(r'auth|login|unauthori[sz]ed|401|403|outage|unavailable|503|upgrade', re.I)
 SECRET_RE = re.compile(r'(token|key|secret|password|bearer)\S*\s*[:=]?\s*\S+', re.I)
-VALID_STATES = {'PASS','PASS_UNREVIEWED','NEEDS_SCOPE_DECISION','BASELINE_FAILED','FAIL','BLOCKED','TIMEOUT','ENVIRONMENT_ERROR','CANCELLED','WAITING_QUOTA','NEEDS_REVIEW','VERIFYING','RUNNING'}
+VALID_STATES = {'PASS','PASS_UNREVIEWED','PASS_WITH_FINDINGS','NEEDS_SCOPE_DECISION','BASELINE_FAILED','FAIL','BLOCKED','TIMEOUT','ENVIRONMENT_ERROR','CANCELLED','WAITING_QUOTA','NEEDS_REVIEW','VERIFYING','RUNNING'}
 OPEN_STATES = {'', 'RUNNING', 'PENDING', 'WAITING_QUOTA', 'NEEDS_REVIEW', 'VERIFYING'}
 FAR = 10 ** 12  # DOWN: no expiry
 
@@ -256,7 +256,7 @@ def main(a):
         s=load(); now=time.time()
         for p in COOLDOWN:
             ts=[t for t in s['tasks'].values() if t.get('pool')==p]
-            passed=sum(t.get('state')=='PASS' for t in ts); failed=sum(t.get('state') in {'FAIL','TIMEOUT','ENVIRONMENT_ERROR','CANCELLED','BLOCKED','NEEDS_SCOPE_DECISION'} for t in ts)
+            passed=sum(t.get('state') in {'PASS','PASS_WITH_FINDINGS'} for t in ts); failed=sum(t.get('state') in {'FAIL','TIMEOUT','ENVIRONMENT_ERROR','CANCELLED','BLOCKED','NEEDS_SCOPE_DECISION'} for t in ts)
             mins=[(t.get('end',now)-t.get('start',now))/60 for t in ts if t.get('end')]
             import statistics
             med=statistics.median(mins) if mins else 0
